@@ -1,0 +1,12 @@
+# Generated native host artifacts (built per machine on install)
+native-host/DragImageHelper.exe
+native-host/com.dragimage.helper.json
+
+# Release & packaging output
+dist/
+
+# OS & editor files
+.DS_Store
+Thumbs.db
+desktop.ini
+*.log

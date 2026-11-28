@@ -1,0 +1,146 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>DragImage</title>
+  <link rel="stylesheet" href="popup.css">
+</head>
+<body>
+  <div class="ambient-canvas" aria-hidden="true">
+    <div class="orb orb-pearl"></div>
+    <div class="orb orb-sapphire"></div>
+  </div>
+
+  <div class="container">
+    <header class="header">
+      <div class="brand">
+        <img src="../icons/icon32.png" alt="DragImage" class="brand-icon">
+        <div>
+          <h1>DragImage</h1>
+          <span class="subtitle">Estante flotante y arrastre directo</span>
+        </div>
+      </div>
+      <label class="ios-switch" title="Activar o desactivar extensión">
+        <input type="checkbox" id="toggle-enabled">
+        <span class="ios-slider"></span>
+      </label>
+    </header>
+
+    <main id="controls" class="glass-capsule controls">
+      <div class="setting-row">
+        <div class="row-icon" aria-hidden="true">
+          <svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
+            <rect x="3" y="4" width="14" height="12" rx="2.5"></rect>
+            <path d="M6.5 13l2.7-3 2.3 2.4 2-2.2 2 2.8"></path>
+            <circle cx="7.5" cy="7.5" r="1"></circle>
+          </svg>
+        </div>
+        <div class="setting-text">
+          <div class="setting-title">Convertir WebP / AVIF a PNG</div>
+          <div class="setting-desc">Compatibilidad con cualquier editor de escritorio</div>
+        </div>
+        <label class="ios-switch">
+          <input type="checkbox" id="toggle-convert">
+          <span class="ios-slider"></span>
+        </label>
+      </div>
+
+      <div class="setting-row">
+        <div class="row-icon" aria-hidden="true">
+          <svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
+            <rect x="4.5" y="9" width="11" height="7.5" rx="2"></rect>
+            <path d="M7 9V6.5a3 3 0 0 1 5.6-1.5"></path>
+          </svg>
+        </div>
+        <div class="setting-text">
+          <div class="setting-title">Desbloquear arrastre normal</div>
+          <div class="setting-desc">Anula bloqueos CSS y scripts anti-arrastre</div>
+        </div>
+        <label class="ios-switch">
+          <input type="checkbox" id="toggle-unlock">
+          <span class="ios-slider"></span>
+        </label>
+      </div>
+
+      <div class="setting-row">
+        <div class="row-icon" aria-hidden="true">
+          <svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M10 3.5l6.5 3.6L10 10.7 3.5 7.1 10 3.5z"></path>
+            <path d="M3.5 10.3L10 13.9l6.5-3.6"></path>
+            <path d="M3.5 13.5L10 17.1l6.5-3.6"></path>
+          </svg>
+        </div>
+        <div class="setting-text">
+          <div class="setting-title">Modo Alt (atravesar capas)</div>
+          <div class="setting-desc">Mantén <kbd>Alt</kbd> para fondos CSS, SVG y Canvas</div>
+        </div>
+        <label class="ios-switch">
+          <input type="checkbox" id="toggle-alt">
+          <span class="ios-slider"></span>
+        </label>
+      </div>
+
+      <div id="site-row" class="site-row hidden">
+        <div class="site-info">
+          <span class="site-label">Sitio actual</span>
+          <span id="site-hostname" class="site-host"></span>
+        </div>
+        <button id="btn-toggle-site" type="button" class="glass-pill-btn">Desactivar aquí</button>
+      </div>
+    </main>
+
+    <section class="glass-capsule native-card">
+      <div class="native-header">
+        <div class="native-title-group">
+          <div class="row-icon" aria-hidden="true">
+            <svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
+              <rect x="3" y="3.5" width="14" height="10" rx="2"></rect>
+              <path d="M7 16.5h6"></path>
+              <path d="M10 13.5v3"></path>
+            </svg>
+          </div>
+          <div>
+            <div class="setting-title">Asistente nativo de Windows</div>
+            <div class="setting-desc">Estante flotante real para editores</div>
+          </div>
+        </div>
+        <span id="native-pill" class="status-pill checking">Comprobando</span>
+      </div>
+
+      <div id="native-connected-actions" class="native-actions hidden">
+        <button id="btn-open-shelf" type="button" class="ios-primary-pill">
+          Abrir estante flotante (Alt+Shift+D)
+        </button>
+      </div>
+
+      <div id="native-setup" class="native-setup hidden">
+        <div class="native-id-row">
+          <span>ID de extensión</span>
+          <code id="ext-id"></code>
+          <button id="btn-copy-id" type="button" class="glass-pill-btn compact">Copiar ID</button>
+        </div>
+        <div class="native-actions">
+          <button id="btn-copy-install" type="button" class="ios-primary-pill">
+            Copiar comando PowerShell
+          </button>
+          <button id="btn-recheck-native" type="button" class="glass-pill-btn">
+            Reprobar
+          </button>
+        </div>
+        <p id="install-feedback" class="native-hint">
+          Ejecuta <code>install.bat</code> en la carpeta del proyecto o pega el comando en PowerShell y pulsa Reprobar.
+        </p>
+      </div>
+    </section>
+
+    <footer class="footer">
+      <p><strong>Estante:</strong> <kbd>Alt</kbd>+Clic o agita el mouse al arrastrar.</p>
+      <p><strong>Clic derecho:</strong> Enviar cualquier imagen al estante flotante.</p>
+    </footer>
+  </div>
+
+  <script src="utils.js"></script>
+  <script src="popup.js"></script>
+</body>
+</html>
