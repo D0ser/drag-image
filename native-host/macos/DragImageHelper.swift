@@ -1188,8 +1188,8 @@ private func startStdioLoop(controller: ShelfController) {
     }
 }
 
-let app = NSApplication.shared
+private let app = NSApplication.shared
 app.setActivationPolicy(.accessory)
-let controller = ShelfController()
+private let controller = ShelfController()
 startStdioLoop(controller: controller)
 app.run()

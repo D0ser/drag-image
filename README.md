@@ -161,6 +161,12 @@ Consulta [DESIGN.md](DESIGN.md) para ver los tokens de tema oscuro/claro, arquit
 - **Permisos de aplicación (UIPI):** Si ejecutas Photoshop u otro editor como *Administrador* y Chrome está abierto en modo normal, Windows bloquea el arrastre entre ventanas por seguridad. Ejecuta ambos programas con el mismo nivel de permisos.
 - **Atajo global y teclado en español:** Si alguna app externa ocupa `Ctrl+Alt+D` (o `AltGr` interfiere con la distribución de tu teclado), haz clic en el botón del atajo dentro del popup para asignar tu propia combinación libre (por ejemplo `Ctrl+Alt+K` o `Ctrl+Shift+Y`).
 
-## Licencia
+## Licencia y créditos de terceros
 
-Distribuido bajo la licencia [MIT](LICENSE).
+El código propio de **DragImage** se distribuye bajo la licencia [MIT](LICENSE). Este repositorio **no redistribuye binarios ni pesos de modelos de terceros**; cuando el usuario activa los modos opcionales de IA local, el trabajador los descarga directamente en su equipo desde sus fuentes originales:
+
+- **[rembg](https://github.com/danielgatis/rembg)** — MIT License.
+- **[IS-Net (`isnet-general-use` / DIS)](https://github.com/xuebinqin/DIS)** — Apache License 2.0.
+- **[ONNX Runtime](https://github.com/microsoft/onnxruntime), Pillow, NumPy y SciPy** — licencias permisivas MIT / BSD / HPND.
+- **[upscayl-ncnn](https://github.com/upscayl/upscayl-ncnn) y modelo `high-fidelity-4x` ([Upscayl](https://github.com/upscayl/upscayl))** — GNU AGPL-3.0 (ejecutados como proceso externo opcional descargado por el usuario).
+- **Modelos ONNX de respaldo (`1x-SuperScale_SPAN`, `2xNomosUni`, `4xNomos8k`, vía [OpenModelDB](https://openmodeldb.info/) / [notaneimu/onnx-image-models](https://huggingface.co/notaneimu/onnx-image-models))** — Creative Commons Attribution 4.0 (CC BY 4.0; créditos a Philip Hofmann / autores de OpenModelDB).

@@ -190,6 +190,8 @@ static char *find_installer_script(void) {
     return NULL;
 }
 
+static char *find_bg_worker_script(void);
+
 static int g_cached_deps_ready = 0;
 static gint64 g_last_ai_check_us = 0;
 static char g_cached_py_path[4096] = {0};
@@ -320,7 +322,8 @@ static char *stage_file_to_temp(const char *filename, const guchar *bytes, gsize
 static void stop_py_worker(void) {
     if (g_py_stdin_fd >= 0) {
         const char *bye = "{\"cmd\":\"quit\"}\n";
-        (void)write(g_py_stdin_fd, bye, strlen(bye));
+        ssize_t ignored_w = write(g_py_stdin_fd, bye, strlen(bye));
+        (void)ignored_w;
         close(g_py_stdin_fd);
         g_py_stdin_fd = -1;
     }
