@@ -1,18 +1,18 @@
 <p align="center">
-  <img src="assets/hero-banner.png" alt="DragImage — Liquid Glass Image Shelf for Chrome & Windows" width="100%">
+  <img src="assets/hero-banner.png" alt="DragImage — Liquid Glass Image Shelf for Chrome, Windows, macOS & Linux" width="100%">
 </p>
 
 <h1 align="center">DragImage</h1>
 
 <p align="center">
-  <strong>Estante flotante Liquid Glass y desbloqueo inteligente para arrastrar imágenes desde cualquier web directamente a tu editor de escritorio.</strong>
+  <strong>Estante flotante multiplataforma con IA local (remoción de fondo + super-resolución 4×) y arrastre nativo de archivos reales directamente a tu editor de escritorio.</strong>
 </p>
 
 <p align="center">
   <img src="https://img.shields.io/badge/Chrome-Manifest%20V3-0A84FF?style=for-the-badge&logo=googlechrome&logoColor=white" alt="Chrome Manifest V3">
-  <img src="https://img.shields.io/badge/Windows-10%20%2F%2011-0078D4?style=for-the-badge&logo=windows&logoColor=white" alt="Windows 10/11">
-  <img src="https://img.shields.io/badge/UI-Liquid%20Glass-1E293B?style=for-the-badge" alt="Liquid Glass">
-  <img src="https://img.shields.io/badge/Dependencies-Zero-30D158?style=for-the-badge" alt="Zero Dependencies">
+  <img src="https://img.shields.io/badge/OS-Windows%20%7C%20macOS%20%7C%20Linux-0078D4?style=for-the-badge" alt="Windows macOS Linux">
+  <img src="https://img.shields.io/badge/IA%20Local-rembg%20%2B%20upscayl--ncnn-30D158?style=for-the-badge" alt="IA Local">
+  <img src="https://img.shields.io/badge/Theme-Auto%20%7C%20Dark%20%7C%20Light-1E293B?style=for-the-badge" alt="Auto Dark Light">
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-ffffff?style=for-the-badge" alt="MIT License"></a>
 </p>
 
@@ -20,16 +20,16 @@
 
 ## ¿Por qué DragImage?
 
-Por seguridad, Chrome no entrega archivos físicos reales (`CF_HDROP`) cuando arrastras una imagen desde una página web hacia programas de escritorio. Eso impide soltar imágenes directamente en editores que exigen archivos del sistema operativo o hace que formatos modernos como **WebP** y **AVIF** fallen al abrirse.
+Por seguridad, Chrome no entrega archivos físicos reales (`CF_HDROP` en Windows / file promise & pasteboard en macOS / `text/uri-list` en Linux) cuando arrastras una imagen desde una página web hacia programas de escritorio. Eso impide soltar imágenes en editores que exigen archivos reales o hace que formatos modernos como **WebP** y **AVIF** fallen.
 
-**DragImage** resuelve ambos problemas combinando una extensión ligera de Chrome con un **estante flotante nativo de Windows en estilo Liquid Glass** (con blur acrílico real en vivo):
+**DragImage** combina una extensión ligera de Chrome (Manifest V3) con un **estante flotante nativo para Windows, macOS y Linux** e incluye procesamiento local con IA listo para diseño y e-commerce:
 
 <p align="center">
   <img src="assets/shelf-showcase.png" alt="Estante flotante DragImage arrastrando una miniatura sobre un lienzo de edición" width="100%">
 </p>
 
 <p align="center">
-  <em>Suelta o envía imágenes al estante flotante y arrástralas como archivos físicos reales (<code>CF_HDROP</code>) directamente sobre tu mesa de trabajo.</em>
+  <em>Suelta o envía imágenes al estante flotante, procesa el fondo o escala hasta 4× con IA local y arrastra archivos PNG listos a Photoshop u otros editores.</em>
 </p>
 
 ---
@@ -42,13 +42,14 @@ Por seguridad, Chrome no entrega archivos físicos reales (`CF_HDROP`) cuando ar
 
 | Función | Descripción |
 |---|---|
-| **Estante Flotante Liquid Glass** | Ventana siempre visible (`TopMost`) con blur acrílico DWM en tiempo real, bordes especulares y tarjetas de miniatura listas para arrastrar individualmente o todas juntas (**Todos**). |
-| **Arrastre real `CF_HDROP`** | Cada miniatura del estante se arrastra como un archivo físico del sistema operativo: Photoshop lo coloca como Objeto Inteligente centrado y ajustado; GIMP, Illustrator, Figma y el Explorador lo reciben de forma nativa. |
-| **Conversión automática WebP / AVIF → PNG** | Descarga y convierte automáticamente `.webp` y `.avif` a `.png` sin pérdida mediante `OffscreenCanvas` antes de entregarlos al estante o al navegador. |
-| **Desbloqueo inteligente** | Anula `draggable="false"`, CSS `-webkit-user-drag: none` y scripts anti-arrastre de cualquier sitio web. |
-| **Modo `Alt` (atravesar capas)** | Mantén `Alt` sobre cualquier elemento para atravesar capas transparentes y capturar `<img>`, `<picture>`, fondos CSS (`background-image`), `<svg>`, `<canvas>` y pósters de `<video>`. |
-| **Agitar para abrir el estante** | Agita el mouse horizontalmente mientras arrastras una imagen en Chrome para que el estante flotante aparezca junto a tu cursor. |
-| **Control por sitio** | Interruptor global ON/OFF, toggles independientes por función y exclusión rápida por dominio desde el popup. |
+| **Estante Flotante Multiplataforma** | Asistente nativo compilado por sistema operativo: **Windows** (`C# 5.0 / WinForms`, `CF_HDROP`), **macOS** (`Swift / AppKit`) y **Linux** (`C / GTK3`). Ventana siempre visible (`TopMost`) con arrastre individual o en lote (**Todos**). |
+| **IA Local de Fondo (`rembg`)** | Selector sincronizado **Original \| Blanco \| Sin fondo**. Usa `isnet-general-use` en trabajador persistente ([`bg_worker.py`](native-host/bg_worker.py)) con modo Estudio (preserva sombras suaves, gotas y tapas translúcidas) y modo Recorte para fondos complejos. |
+| **Super-Resolución IA (`Off \| 1× \| 2× \| 4×`)** | Mejora de nitidez (`1x-SuperScale_SPAN.onnx`) y escalado HD GPU Vulkan (`upscayl-ncnn` con `high-fidelity-4x` para `2×`/`4×` + fallback ONNX) optimizado para producto y tipografía, con salida PNG mínima de **`150 PPP`** para mesas de trabajo de Photoshop. |
+| **Reprocesado por tarjeta** | Clic derecho sobre cualquier tarjeta del estante para cambiar solo esa imagen entre *Original*, *Fondo blanco*, *Sin fondo* y *1× / 2× / 4×*, con caché instantánea y vista damero para transparencia. |
+| **Atajo global personalizable** | Abre y cierra el estante con la misma combinación dentro y fuera de Chrome (**`Ctrl+Alt+D`** por defecto). Puedes grabar tu propio atajo desde el popup con detección automática de choques con Chrome o Windows. |
+| **Tema Automático / Oscuro / Claro** | Selector sincronizado entre el popup y el estante nativo: en modo **Automático** sigue en vivo el tema del sistema (`AppsUseLightTheme` en Windows y `prefers-color-scheme` en Chrome). |
+| **Desbloqueo, WebP/AVIF → PNG y Modo `Alt`** | Anula bloqueos anti-arrastre, convierte `.webp`/`.avif` a `.png` sin pérdida, atraviesa capas transparentes con `Alt` (`<img>`, `<picture>`, fondos CSS, `<svg>`, `<canvas>`, pósters de `<video>`) y permite excluir dominios. |
+| **Instalación de Python + IA en 1 clic** | Detecta el sistema operativo, comprueba si existe Python ≥ 3.10 (si falta, ofrece instalar la última versión oficial), crea el entorno aislado `~/.dragimage/venv`, instala `requirements.txt` y descarga los modelos automáticamente. |
 
 ---
 
@@ -56,17 +57,16 @@ Por seguridad, Chrome no entrega archivos físicos reales (`CF_HDROP`) cuando ar
 
 | Acción | Cómo usarlo |
 |---|---|
+| **Mostrar u ocultar el estante (global)** | **`Ctrl + Alt + D`** dentro o fuera de Chrome (personalizable en el popup; respaldo `Alt + Shift + D`) |
 | **Enviar al estante al instante** | `Alt + Clic` sobre cualquier imagen, fondo CSS, `<svg>` o `<canvas>` |
-| **Abrir estante mientras arrastras** | Agita el cursor de izquierda a derecha mientras sostienes una imagen |
-| **Mostrar u ocultar el estante** | `Alt + Shift + D` desde cualquier pestaña |
-| **Menú contextual** | Clic derecho sobre una imagen → **Enviar al estante flotante DragImage** |
+| **Abrir estante mientras arrastras** | Agita el cursor horizontalmente mientras sostienes una imagen |
+| **Menú contextual web** | Clic derecho sobre una imagen → **Enviar al estante flotante DragImage** |
+| **Reprocesar tarjeta en el estante** | Clic derecho sobre una tarjeta → elegir fondo o escala IA (`Original`, `Blanco`, `Sin fondo`, `1×`, `2×`, `4×`) |
 | **Arrastrar varias imágenes** | Arrastra desde el botón azul **Todos** en la barra superior del estante |
 
 ---
 
-## Instalación (Windows + Chrome)
-
-No requiere Node.js, Rust ni permisos de administrador: el asistente nativo se compila localmente con `csc.exe` (.NET Framework 4.x incluido en Windows).
+## Instalación (PC nueva)
 
 ### Paso 1 — Cargar la extensión en Chrome
 1. Clona o descarga este repositorio:
@@ -77,12 +77,23 @@ No requiere Node.js, Rust ni permisos de administrador: el asistente nativo se c
 3. Activa el **Modo de desarrollador** (esquina superior derecha).
 4. Haz clic en **Cargar descomprimida** (`Load unpacked`) y selecciona la carpeta del repositorio.
 
-### Paso 2 — Vincular el estante flotante (una sola vez)
-1. Haz doble clic en **`install.bat`** en la raíz del proyecto (o ejecuta `./native-host/install-helper.ps1` en PowerShell).
-2. Haz clic en el icono de **DragImage** en Chrome, pulsa **Copiar ID** y pégalo cuando el instalador lo solicite.
-3. En el popup, pulsa **Reprobar** hasta ver el indicador **Conectado** y recarga tus pestañas abiertas.
+### Paso 2 — Vincular el asistente nativo + IA (automático según tu SO)
 
-> Para desinstalar el registro del asistente nativo en cualquier momento, ejecuta `./native-host/uninstall-helper.ps1`.
+El popup detecta automáticamente si estás en **Windows**, **macOS** o **Linux** y te da el comando exacto con tu ID de extensión:
+
+- **Windows:** Haz doble clic en **`install.bat`** (o pega el comando PowerShell del popup). Compila [`DragImageHelper.exe`](native-host/DragImageHelper.cs) con `.NET Framework 4.x`, registra Native Messaging en `HKCU`, detecta Python ≥ 3.10 (ofreciendo instalar la última versión vía `winget` / `python.org` si falta), crea `~/.dragimage/venv`, instala [`requirements.txt`](native-host/requirements.txt) y precalienta los modelos de IA.
+- **macOS:** Ejecuta en Terminal (requiere Xcode Command Line Tools / `swiftc`):
+  ```bash
+  bash ./native-host/macos/install-macos.sh "<EXTENSION_ID>"
+  ```
+- **Linux:** Ejecuta en Terminal (requiere `gcc`, `libgtk-3-dev`, `libjson-glib-dev`):
+  ```bash
+  bash ./native-host/linux/install-linux.sh "<EXTENSION_ID>"
+  ```
+
+> Si ya vinculaste el asistente nativo sin Python/IA, abre el popup de **DragImage** y pulsa el botón **Instalar Python + IA (1 clic)**. El modo **Original** y el arrastre nativo funcionan incluso sin Python instalado.
+
+> Para desinstalar el registro en cualquier sistema ejecuta [`uninstall-helper.ps1`](native-host/uninstall-helper.ps1), [`uninstall-macos.sh`](native-host/macos/uninstall-macos.sh) o [`uninstall-linux.sh`](native-host/linux/uninstall-linux.sh).
 
 ---
 
@@ -90,50 +101,65 @@ No requiere Node.js, Rust ni permisos de administrador: el asistente nativo se c
 
 ```text
 dragimage/
-├── manifest.json                 # Configuración Chrome Manifest V3
-├── install.bat                   # Instalador de 1 clic para Windows
-├── DESIGN.md                     # Especificación del sistema Liquid Glass
-├── LICENSE                       # Licencia MIT
-├── assets/                       # Recursos visuales del repositorio
-│   ├── hero-banner.png
-│   ├── shelf-showcase.png
-│   └── features-showcase.png
-├── icons/                        # Iconos de la extensión (16, 32, 48, 128 px)
+├── manifest.json                         # Configuración Chrome Manifest V3
+├── install.bat                           # Instalador todo-en-uno para Windows
+├── DESIGN.md                             # Especificación del sistema visual Liquid Glass
+├── LICENSE                               # Licencia MIT
+├── .github/workflows/
+│   └── build-native-helpers.yml          # CI: compila y empaqueta Win, macOS, Linux y extensión en cada push
+├── assets/                               # Recursos visuales del repositorio
+├── icons/                                # Iconos de la extensión (16, 32, 48, 128 px)
 ├── src/
-│   ├── background.js             # Service worker, menú contextual y Native Messaging
-│   ├── content.js                # Modo inteligente, modo Alt, gesto de agitar y toasts
-│   ├── utils.js                  # Detección de formatos por magic bytes y sanitización
-│   └── popup.html / .css / .js   # Interfaz Liquid Glass del popup
+│   ├── background.js                     # Service worker, menú contextual, Native Messaging y hotkeys
+│   ├── content.js                        # Desbloqueo inteligente, modo Alt, atajo, agitar y toasts
+│   ├── utils.js                          # Validación de atajos/temas, magic bytes, comandos por SO
+│   └── popup.html / .css / .js           # Popup (tema Auto/Oscuro/Claro, grabador de atajo, IA 1 clic)
 ├── native-host/
-│   ├── DragImageHelper.cs        # Estante flotante Acrylic DWM (C# 5.0 / WinForms)
-│   ├── install-helper.ps1        # Compilador y registro en HKCU
-│   └── uninstall-helper.ps1      # Limpieza de registro y binarios locales
+│   ├── DragImageHelper.cs                # Estante Windows (C# 5.0 / WinForms, RegisterHotKey, CF_HDROP)
+│   ├── bg_worker.py                      # Worker persistente rembg + upscayl-ncnn Vulkan GPU + ONNX + 150 PPP
+│   ├── requirements.txt                  # Dependencias Python de IA (rembg, onnxruntime, pillow, numpy, scipy)
+│   ├── install-helper.ps1                # Instalador Windows (helper + Python + venv + warmup)
+│   ├── uninstall-helper.ps1              # Desinstalador Windows
+│   ├── macos/
+│   │   ├── DragImageHelper.swift         # Estante nativo macOS (Swift / AppKit)
+│   │   ├── install-macos.sh              # Instalador macOS + Python/IA
+│   │   └── uninstall-macos.sh
+│   └── linux/
+│       ├── dragimage-helper.c            # Estante nativo Linux (C / GTK3 / json-glib)
+│       ├── install-linux.sh              # Instalador Linux + Python/IA
+│       └── uninstall-linux.sh
 ├── scripts/
-│   └── package-extension.ps1     # Empaqueta el .zip limpio para Chrome Web Store / Releases
+│   └── package-extension.ps1             # Empaqueta el .zip limpio de Chrome en dist/
 └── tests/
-    ├── utils.test.js             # Pruebas unitarias de utilidades
-    └── native-helper.test.js     # Pruebas stdio de Chrome Native Messaging
+    ├── utils.test.js                     # Pruebas unitarias (formatos, atajos, temas, comandos SO)
+    └── native-helper.test.js             # Pruebas stdio de Chrome Native Messaging (Win / macOS / Linux)
 ```
 
 ---
 
-## Desarrollo, pruebas y empaquetado
+## Desarrollo, pruebas y CI
 
 ```powershell
 # Ejecutar toda la suite de pruebas (Node.js 18+)
 node --test tests/utils.test.js tests/native-helper.test.js
 
+# Verificar worker de IA
+python native-host/bg_worker.py --check
+
 # Generar .zip limpio de la extensión en dist/dragimage-chrome-extension.zip
 powershell -ExecutionPolicy Bypass -File .\scripts\package-extension.ps1
 ```
 
-Consulta [DESIGN.md](DESIGN.md) para ver los tokens de color, radios, reflejos especulares y decisiones del sistema visual **Liquid Glass**.
+Cada `git push` ejecuta automáticamente [`.github/workflows/build-native-helpers.yml`](.github/workflows/build-native-helpers.yml) para compilar y probar los binarios nativos de **Windows**, **macOS** y **Linux**, junto con el paquete de la extensión.
+
+Consulta [DESIGN.md](DESIGN.md) para ver los tokens de tema oscuro/claro, arquitectura de renderizado sin parpadeos y componentes Liquid Glass.
 
 ---
 
 ## Consejos en Windows
 
-- **Permisos de aplicación (UIPI):** Si ejecutas tu editor de imágenes como *Administrador* y Chrome está abierto en modo normal, Windows bloquea el arrastre entre ventanas por seguridad. Ejecuta ambos programas con el mismo nivel de permisos.
+- **Permisos de aplicación (UIPI):** Si ejecutas Photoshop u otro editor como *Administrador* y Chrome está abierto en modo normal, Windows bloquea el arrastre entre ventanas por seguridad. Ejecuta ambos programas con el mismo nivel de permisos.
+- **Atajo global y teclado en español:** Si alguna app externa ocupa `Ctrl+Alt+D` (o `AltGr` interfiere con la distribución de tu teclado), haz clic en el botón del atajo dentro del popup para asignar tu propia combinación libre (por ejemplo `Ctrl+Alt+K` o `Ctrl+Shift+Y`).
 
 ## Licencia
 
