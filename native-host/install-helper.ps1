@@ -7,6 +7,7 @@ $ErrorActionPreference = 'Stop'
 $HostDir = Split-Path -Parent $MyInvocation.MyCommand.Path
 $CsPath = Join-Path $HostDir 'DragImageHelper.cs'
 $ExePath = Join-Path $HostDir 'DragImageHelper.exe'
+$BgWorkerPath = Join-Path $HostDir 'bg_worker.py'
 $ManifestPath = Join-Path $HostDir 'com.dragimage.helper.json'
 $HostName = 'com.dragimage.helper'
 
@@ -98,5 +99,20 @@ Write-Host "Asistente nativo instalado correctamente." -ForegroundColor Green
 Write-Host "  Ejecutable : $ExePath"
 Write-Host "  Manifiesto : $ManifestPath"
 Write-Host "  Registro   : $regKey"
+if (Test-Path $BgWorkerPath) {
+  Write-Host "  Worker IA  : $BgWorkerPath"
+  $pyCandidate = Get-ChildItem "$env:LOCALAPPDATA\Python\pythoncore-*\python.exe" -ErrorAction SilentlyContinue |
+    Sort-Object FullName -Descending | Select-Object -First 1 -ExpandProperty FullName
+  if (-not $pyCandidate) {
+    $pyCandidate = Get-ChildItem "$env:LOCALAPPDATA\Programs\Python\Python*\python.exe" -ErrorAction SilentlyContinue |
+      Sort-Object FullName -Descending | Select-Object -First 1 -ExpandProperty FullName
+  }
+  if ($pyCandidate) {
+    $checkOut = & $pyCandidate $BgWorkerPath --check 2>$null
+    Write-Host "  Python IA  : $pyCandidate ($checkOut)" -ForegroundColor Gray
+  } else {
+    Write-Host "  Python IA  : No detectado automaticamente (modo Original seguira funcionando)." -ForegroundColor Yellow
+  }
+}
 Write-Host ""
 Write-Host "Ya puedes recargar tus pestanas en Chrome y arrastrar imagenes directamente a tu editor favorito." -ForegroundColor Cyan

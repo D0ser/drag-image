@@ -13,6 +13,7 @@
 
   const {
     DEFAULT_SETTINGS,
+    matchesShortcutEvent,
     extractBackgroundImageUrls,
     extToMime,
     isWebpOrAvif,
@@ -605,12 +606,18 @@
   async function sendTargetToFloatingShelf(targetSnapshot, blobSnapshot, screenX, screenY) {
     if (!targetSnapshot) return;
 
+    const bgMode = utils.normalizeBgMode ? utils.normalizeBgMode(settings.bgMode) : (settings.bgMode || 'original');
+    const enhanceMode = utils.normalizeEnhanceMode
+      ? utils.normalizeEnhanceMode(settings.enhanceMode)
+      : (settings.enhanceMode || 'off');
     let payload = null;
     if (targetSnapshot.url) {
       payload = {
         type: 'SEND_TO_SHELF',
         url: targetSnapshot.url,
         convertWebpAvif: Boolean(settings.convertWebpAvif),
+        bgMode,
+        enhanceMode,
         showShelf: true,
         x: screenX,
         y: screenY
@@ -623,6 +630,8 @@
         type: 'SEND_TO_SHELF',
         filename: `${targetSnapshot.kind}_${targetSnapshot.width}x${targetSnapshot.height}.${ext}`,
         base64,
+        bgMode,
+        enhanceMode,
         showShelf: true,
         x: screenX,
         y: screenY
@@ -634,6 +643,18 @@
     const res = await sendMessageAsync(payload);
     if (!res || !res.ok) {
       showToast('Conecta el Asistente nativo desde el popup de DragImage', true);
+    } else if (res.processing) {
+      let msg = 'Procesando en el estante...';
+      if (bgMode !== 'original' && enhanceMode !== 'off') {
+        msg = `Procesando fondo y mejora ${enhanceMode.toUpperCase()} en el estante...`;
+      } else if (enhanceMode !== 'off') {
+        msg = `Mejorando calidad ${enhanceMode.toUpperCase()} en el estante...`;
+      } else if (bgMode === 'white') {
+        msg = 'Procesando fondo blanco en el estante...';
+      } else if (bgMode === 'transparent') {
+        msg = 'Quitando fondo en el estante...';
+      }
+      showToast(msg);
     }
   }
 
@@ -971,6 +992,32 @@
   window.addEventListener(
     'keydown',
     (e) => {
+      const configured = settings.shelfShortcut || 'Ctrl+Alt+D';
+      const isConfiguredShortcut = matchesShortcutEvent(e, configured);
+      const isKeyD = e.code === 'KeyD' || (e.key && e.key.toLowerCase() === 'd');
+      const isAltShiftD =
+        configured === 'Ctrl+Alt+D' &&
+        e.altKey &&
+        e.shiftKey &&
+        !e.ctrlKey &&
+        !e.metaKey &&
+        isKeyD;
+      if ((isConfiguredShortcut || isAltShiftD) && !e.repeat) {
+        e.preventDefault();
+        e.stopPropagation();
+        altHeld = false;
+        didUseAlt = false;
+        hideAltOverlay();
+        sendMessageAsync({ type: 'TOGGLE_SHELF' }).then((res) => {
+          if (!res) {
+            showToast('Recarga esta pestaña para activar el atajo de DragImage', true);
+          } else if (!res.ok) {
+            showToast('Conecta el Asistente nativo desde el popup de DragImage', true);
+          }
+        });
+        return;
+      }
+
       if (e.key !== 'Alt' || altHeld || isDragging) return;
       if (!isActiveForSite() || !settings.altPierceMode) return;
       altHeld = true;

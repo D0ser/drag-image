@@ -2,6 +2,10 @@ importScripts('utils.js');
 
 const {
   DEFAULT_SETTINGS,
+  normalizeBgMode,
+  normalizeEnhanceMode,
+  normalizeThemeMode,
+  parseShortcut,
   detectImageTypeFromBytes,
   extToMime,
   buildSafeFilename,
@@ -38,10 +42,12 @@ chrome.runtime.onInstalled.addListener(() => {
     }
   });
   setupContextMenus();
+  warmNativePort();
 });
 
 chrome.runtime.onStartup.addListener(() => {
   setupContextMenus();
+  warmNativePort();
 });
 
 function getSettingsAsync() {
@@ -74,7 +80,17 @@ function ensureNativePort() {
 
   const port = chrome.runtime.connectNative(NATIVE_HOST_NAME);
   port.onMessage.addListener((msg) => {
-    if (!msg || !msg.id) return;
+    if (!msg) return;
+    if (!msg.id) {
+      if (msg.type === 'BG_MODE_CHANGED') {
+        const bgMode = normalizeBgMode(msg.bgMode);
+        chrome.storage.sync.set({ bgMode });
+      } else if (msg.type === 'ENHANCE_MODE_CHANGED') {
+        const enhanceMode = normalizeEnhanceMode(msg.enhanceMode);
+        chrome.storage.sync.set({ enhanceMode });
+      }
+      return;
+    }
     const pending = pendingNativeRequests.get(msg.id);
     if (!pending) return;
     clearTimeout(pending.timer);
@@ -93,7 +109,38 @@ function ensureNativePort() {
   });
 
   nativePort = port;
+  getSettingsAsync()
+    .then((settings) => {
+      if (nativePort === port) {
+        try {
+          const parsedShortcut =
+            parseShortcut(settings.shelfShortcut) || parseShortcut('Ctrl+Alt+D');
+          port.postMessage({ type: 'SET_BG_MODE', bgMode: normalizeBgMode(settings.bgMode) });
+          port.postMessage({ type: 'SET_ENHANCE_MODE', enhanceMode: normalizeEnhanceMode(settings.enhanceMode) });
+          port.postMessage({ type: 'SET_THEME', themeMode: normalizeThemeMode(settings.themeMode) });
+          if (parsedShortcut) {
+            port.postMessage({
+              type: 'SET_HOTKEY',
+              shortcut: parsedShortcut.label,
+              mods: parsedShortcut.mods,
+              vk: parsedShortcut.vk
+            });
+          }
+        } catch (_) {
+          // Ignore if port disconnected before sync
+        }
+      }
+    })
+    .catch(() => {});
   return port;
+}
+
+function warmNativePort() {
+  try {
+    ensureNativePort();
+  } catch (_) {
+    // Native host not installed yet; popup handles setup
+  }
 }
 
 function sendNativeRequest(payload, timeoutMs = 10000) {
@@ -125,23 +172,43 @@ function sendNativeRequest(payload, timeoutMs = 10000) {
   });
 }
 
+let lastShelfToggleAt = 0;
+
+function requestToggleShelf(x, y) {
+  const now = Date.now();
+  if (now - lastShelfToggleAt < 250) {
+    return Promise.resolve({ ok: true, debounced: true });
+  }
+  lastShelfToggleAt = now;
+  return sendNativeRequest({ type: 'TOGGLE_SHELF', x, y }, 3000);
+}
+
 chrome.commands.onCommand.addListener((command) => {
   if (command !== 'toggle-shelf') return;
-  sendNativeRequest({ type: 'TOGGLE_SHELF' }, 3000).catch(() => {});
+  requestToggleShelf().catch(() => {});
 });
 
 chrome.contextMenus.onClicked.addListener(async (info, tab) => {
   if (!info || !info.srcUrl || info.menuItemId !== 'dragimage-send-shelf') return;
   const settings = await getSettingsAsync();
   const tabId = tab && tab.id ? tab.id : null;
+  const bgMode = normalizeBgMode(settings.bgMode);
+  const enhanceMode = normalizeEnhanceMode(settings.enhanceMode);
 
   try {
-    await handleSendToShelf({
+    const result = await handleSendToShelf({
       url: info.srcUrl,
       convertWebpAvif: settings.convertWebpAvif,
+      bgMode,
+      enhanceMode,
       showShelf: true
     });
-    notifyTabToast(tabId, '✓ Imagen enviada al estante flotante');
+    notifyTabToast(
+      tabId,
+      result && result.processing
+        ? '✓ Enviada al estante (procesando con IA...)'
+        : '✓ Imagen enviada al estante flotante'
+    );
   } catch (_) {
     notifyTabToast(tabId, 'Conecta el Asistente nativo desde el popup de DragImage', true);
   }
@@ -157,7 +224,14 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
       .then((res) => {
         sendResponse({
           connected: Boolean(res && res.ok),
-          version: res && res.version ? res.version : null
+          version: res && res.version ? res.version : null,
+          bgMode: res && res.bgMode ? normalizeBgMode(res.bgMode) : 'original',
+          enhanceMode: res && res.enhanceMode ? normalizeEnhanceMode(res.enhanceMode) : 'off',
+          bgAvailable: Boolean(res && res.bgAvailable),
+          hotKeyRegistered: Boolean(res && res.hotKeyRegistered),
+          shortcut: res && res.shortcut ? res.shortcut : 'Ctrl+Alt+D',
+          themeMode: res && res.themeMode ? normalizeThemeMode(res.themeMode) : 'auto',
+          effectiveTheme: res && res.effectiveTheme ? res.effectiveTheme : 'dark'
         });
       })
       .catch((err) => {
@@ -169,10 +243,86 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     return true;
   }
 
-  if (message.type === 'SHOW_SHELF' || message.type === 'TOGGLE_SHELF') {
+  if (message.type === 'SET_BG_MODE') {
+    const bgMode = normalizeBgMode(message.bgMode);
+    sendNativeRequest({ type: 'SET_BG_MODE', bgMode }, 3000)
+      .then((res) => sendResponse(res || { ok: true, bgMode }))
+      .catch((err) =>
+        sendResponse({
+          ok: false,
+          nativeUnavailable: true,
+          error: err && err.message ? err.message : String(err)
+        })
+      );
+    return true;
+  }
+
+  if (message.type === 'SET_ENHANCE_MODE') {
+    const enhanceMode = normalizeEnhanceMode(message.enhanceMode);
+    sendNativeRequest({ type: 'SET_ENHANCE_MODE', enhanceMode }, 3000)
+      .then((res) => sendResponse(res || { ok: true, enhanceMode }))
+      .catch((err) =>
+        sendResponse({
+          ok: false,
+          nativeUnavailable: true,
+          error: err && err.message ? err.message : String(err)
+        })
+      );
+    return true;
+  }
+
+  if (message.type === 'SET_THEME') {
+    const themeMode = normalizeThemeMode(message.themeMode);
+    sendNativeRequest({ type: 'SET_THEME', themeMode }, 3000)
+      .then((res) => sendResponse(res || { ok: true, themeMode }))
+      .catch((err) =>
+        sendResponse({
+          ok: false,
+          nativeUnavailable: true,
+          error: err && err.message ? err.message : String(err)
+        })
+      );
+    return true;
+  }
+
+  if (message.type === 'SET_HOTKEY') {
+    const parsed = parseShortcut(message.shortcut);
+    if (!parsed) {
+      sendResponse({ ok: false, error: 'Atajo inválido' });
+      return false;
+    }
+    sendNativeRequest(
+      { type: 'SET_HOTKEY', shortcut: parsed.label, mods: parsed.mods, vk: parsed.vk },
+      3000
+    )
+      .then((res) => sendResponse(res || { ok: true, shortcut: parsed.label, registered: true }))
+      .catch((err) =>
+        sendResponse({
+          ok: false,
+          nativeUnavailable: true,
+          error: err && err.message ? err.message : String(err)
+        })
+      );
+    return true;
+  }
+
+  if (message.type === 'TOGGLE_SHELF') {
+    requestToggleShelf(message.x, message.y)
+      .then((res) => sendResponse(res || { ok: true }))
+      .catch((err) =>
+        sendResponse({
+          ok: false,
+          nativeUnavailable: true,
+          error: err && err.message ? err.message : String(err)
+        })
+      );
+    return true;
+  }
+
+  if (message.type === 'SHOW_SHELF') {
     sendNativeRequest(
       {
-        type: message.type,
+        type: 'SHOW_SHELF',
         x: message.x,
         y: message.y
       },
@@ -215,6 +365,13 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
 });
 
 async function handleSendToShelf(params) {
+  const settings = await getSettingsAsync();
+  const bgMode = params.bgMode
+    ? normalizeBgMode(params.bgMode)
+    : normalizeBgMode(settings.bgMode);
+  const enhanceMode = params.enhanceMode
+    ? normalizeEnhanceMode(params.enhanceMode)
+    : normalizeEnhanceMode(settings.enhanceMode);
   let filename = params.filename || 'imagen.png';
   let base64 = params.base64 || '';
   let mime = 'image/png';
@@ -239,6 +396,8 @@ async function handleSendToShelf(params) {
         type: 'STAGE_FILE',
         filename,
         base64,
+        bgMode,
+        enhanceMode,
         addToShelf: true,
         showShelf: params.showShelf !== false,
         x: params.x,
@@ -263,7 +422,10 @@ async function handleSendToShelf(params) {
     filename,
     width,
     height,
-    converted
+    converted,
+    bgMode: staged.bgMode ? normalizeBgMode(staged.bgMode) : bgMode,
+    enhanceMode: staged.enhanceMode ? normalizeEnhanceMode(staged.enhanceMode) : enhanceMode,
+    processing: Boolean(staged.processing)
   };
 }
 

@@ -1,0 +1,127 @@
+name: Build Cross-Platform Native Helpers
+
+on:
+  push:
+  workflow_dispatch:
+
+jobs:
+  build-windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+
+      - name: Compile DragImageHelper.exe (C# 5.0 / .NET 4.x)
+        shell: pwsh
+        run: |
+          $csc = "$env:SystemRoot\Microsoft.NET\Framework64\v4.0.30319\csc.exe"
+          & $csc /nologo /optimize /target:winexe `
+            /r:System.Windows.Forms.dll `
+            /r:System.Drawing.dll `
+            /r:System.Web.Extensions.dll `
+            /out:native-host\DragImageHelper.exe `
+            native-host\DragImageHelper.cs
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Run unit and native stdio tests
+        run: node --test tests/utils.test.js tests/native-helper.test.js
+
+      - name: Package Windows native helper bundle
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path dist\win | Out-Null
+          Copy-Item install.bat dist\win\
+          Copy-Item native-host\DragImageHelper.exe, native-host\bg_worker.py, native-host\install-helper.ps1, native-host\uninstall-helper.ps1 dist\win\
+          Compress-Archive -Path dist\win\* -DestinationPath dist\dragimage-helper-windows-x64.zip -Force
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dragimage-helper-windows-x64
+          path: dist/dragimage-helper-windows-x64.zip
+
+  build-macos:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+
+      - name: Compile DragImageHelper (Swift / AppKit)
+        run: |
+          swiftc -O -framework AppKit -framework Foundation \
+            -o native-host/macos/DragImageHelper \
+            native-host/macos/DragImageHelper.swift
+          chmod +x native-host/macos/DragImageHelper native-host/macos/install-macos.sh native-host/macos/uninstall-macos.sh
+
+      - name: Run unit and native stdio tests
+        env:
+          DRAGIMAGE_HELPER_EXE: ./native-host/macos/DragImageHelper
+        run: node --test tests/utils.test.js tests/native-helper.test.js
+
+      - name: Package macOS native helper bundle
+        run: |
+          mkdir -p dist/macos
+          cp native-host/macos/DragImageHelper native-host/macos/install-macos.sh native-host/macos/uninstall-macos.sh native-host/bg_worker.py dist/macos/
+          (cd dist/macos && zip -r ../dragimage-helper-macos.zip .)
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dragimage-helper-macos
+          path: dist/dragimage-helper-macos.zip
+
+  build-linux:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+
+      - name: Install GTK3 and json-glib build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential libgtk-3-dev libjson-glib-dev xvfb zip
+
+      - name: Compile dragimage-helper (C / GTK3)
+        run: |
+          gcc -O2 -Wall -Wextra -o native-host/linux/dragimage-helper \
+            native-host/linux/dragimage-helper.c \
+            $(pkg-config --cflags --libs gtk+-3.0 json-glib-1.0) -lpthread
+          chmod +x native-host/linux/dragimage-helper native-host/linux/install-linux.sh native-host/linux/uninstall-linux.sh
+
+      - name: Run unit and native stdio tests
+        env:
+          DRAGIMAGE_HELPER_EXE: ./native-host/linux/dragimage-helper
+        run: xvfb-run -a node --test tests/utils.test.js tests/native-helper.test.js
+
+      - name: Package Linux native helper bundle
+        run: |
+          mkdir -p dist/linux
+          cp native-host/linux/dragimage-helper native-host/linux/install-linux.sh native-host/linux/uninstall-linux.sh native-host/bg_worker.py dist/linux/
+          (cd dist/linux && zip -r ../dragimage-helper-linux-x64.zip .)
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dragimage-helper-linux-x64
+          path: dist/dragimage-helper-linux-x64.zip
+
+  package-extension:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Package Chrome extension zip
+        run: |
+          mkdir -p dist
+          zip -r dist/dragimage-chrome-extension.zip manifest.json src icons
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dragimage-chrome-extension
+          path: dist/dragimage-chrome-extension.zip

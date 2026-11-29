@@ -3,6 +3,15 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const {
+  DEFAULT_SETTINGS,
+  normalizeBgMode,
+  normalizeEnhanceMode,
+  normalizeThemeMode,
+  parseShortcut,
+  formatShortcutFromEvent,
+  matchesShortcutEvent,
+  getShortcutConflictWarning,
+  getPlatformInstallInfo,
   extractBackgroundImageUrls,
   detectImageTypeFromBytes,
   mimeToExt,
@@ -12,6 +21,96 @@ const {
   uint8ArrayToBase64,
   base64ToUint8Array
 } = require('../src/utils.js');
+
+test('DEFAULT_SETTINGS and normalizeBgMode handle background modes safely', () => {
+  assert.equal(DEFAULT_SETTINGS.bgMode, 'original');
+  assert.equal(normalizeBgMode('original'), 'original');
+  assert.equal(normalizeBgMode('white'), 'white');
+  assert.equal(normalizeBgMode('transparent'), 'transparent');
+  assert.equal(normalizeBgMode(' WHITE '), 'white');
+  assert.equal(normalizeBgMode('Transparent'), 'transparent');
+  assert.equal(normalizeBgMode('unknown'), 'original');
+  assert.equal(normalizeBgMode(null), 'original');
+});
+
+test('DEFAULT_SETTINGS and normalizeEnhanceMode handle enhancer scales safely', () => {
+  assert.equal(DEFAULT_SETTINGS.enhanceMode, 'off');
+  assert.equal(normalizeEnhanceMode('off'), 'off');
+  assert.equal(normalizeEnhanceMode('1x'), '1x');
+  assert.equal(normalizeEnhanceMode('2x'), '2x');
+  assert.equal(normalizeEnhanceMode('4x'), '4x');
+  assert.equal(normalizeEnhanceMode(' 4X '), '4x');
+  assert.equal(normalizeEnhanceMode('8x'), 'off');
+  assert.equal(normalizeEnhanceMode(null), 'off');
+});
+
+test('DEFAULT_SETTINGS, normalizeThemeMode and shortcut helpers validate and match combos', () => {
+  assert.equal(DEFAULT_SETTINGS.themeMode, 'auto');
+  assert.equal(DEFAULT_SETTINGS.shelfShortcut, 'Ctrl+Alt+D');
+  assert.equal(normalizeThemeMode('auto'), 'auto');
+  assert.equal(normalizeThemeMode(' LIGHT '), 'light');
+  assert.equal(normalizeThemeMode('dark'), 'dark');
+  assert.equal(normalizeThemeMode('sepia'), 'auto');
+
+  const p = parseShortcut('alt + ctrl + d');
+  assert.deepEqual(p, {
+    label: 'Ctrl+Alt+D',
+    ctrl: true,
+    alt: true,
+    shift: false,
+    key: 'D',
+    code: 'KeyD',
+    mods: 3,
+    vk: 68
+  });
+
+  const f9 = parseShortcut('f9');
+  assert.equal(f9, null); // Requires at least one modifier
+  const shiftF9 = parseShortcut('Shift+F9');
+  assert.equal(shiftF9.label, 'Shift+F9');
+  assert.equal(shiftF9.mods, 4);
+  assert.equal(shiftF9.vk, 120);
+  assert.equal(parseShortcut('Shift+A'), null); // Plain Shift+letter disallowed
+  assert.equal(parseShortcut('A'), null);
+
+  assert.equal(
+    formatShortcutFromEvent({ ctrlKey: true, altKey: false, shiftKey: true, metaKey: false, code: 'KeyK', key: 'K' }),
+    'Ctrl+Shift+K'
+  );
+  assert.equal(
+    formatShortcutFromEvent({ ctrlKey: true, altKey: false, shiftKey: false, metaKey: false, code: 'ControlLeft', key: 'Control' }),
+    null
+  );
+
+  assert.equal(
+    matchesShortcutEvent({ ctrlKey: true, altKey: true, shiftKey: false, metaKey: false, code: 'KeyD', key: 'd' }, 'Ctrl+Alt+D'),
+    true
+  );
+  assert.equal(
+    matchesShortcutEvent({ ctrlKey: true, altKey: false, shiftKey: false, metaKey: false, code: 'KeyD', key: 'd' }, 'Ctrl+Alt+D'),
+    false
+  );
+
+  assert.match(getShortcutConflictWarning('Ctrl+T'), /Nueva pestaña/);
+  assert.equal(getShortcutConflictWarning('Ctrl+Alt+D'), null);
+});
+
+test('getPlatformInstallInfo returns OS-specific install commands and labels', () => {
+  const win = getPlatformInstallInfo('win', 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa');
+  assert.equal(win.os, 'win');
+  assert.match(win.title, /Windows/);
+  assert.match(win.installCommand, /install-helper\.ps1/);
+
+  const mac = getPlatformInstallInfo('mac', 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa');
+  assert.equal(mac.os, 'mac');
+  assert.match(mac.title, /macOS/);
+  assert.match(mac.installCommand, /install-macos\.sh/);
+
+  const lin = getPlatformInstallInfo('linux', 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa');
+  assert.equal(lin.os, 'linux');
+  assert.match(lin.title, /Linux/);
+  assert.match(lin.installCommand, /install-linux\.sh/);
+});
 
 test('extractBackgroundImageUrls parses url() entries and ignores gradients/none', () => {
   assert.deepEqual(extractBackgroundImageUrls('none'), []);

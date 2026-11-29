@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Diagnostics;
 using System.Drawing;
 using System.Drawing.Drawing2D;
 using System.Drawing.Text;
@@ -11,6 +12,7 @@ using System.Text.RegularExpressions;
 using System.Threading;
 using System.Web.Script.Serialization;
 using System.Windows.Forms;
+using Microsoft.Win32;
 
 namespace DragImageHelper
 {
@@ -42,14 +44,41 @@ namespace DragImageHelper
         [DllImport("user32.dll")]
         private static extern int SetWindowCompositionAttribute(IntPtr hwnd, ref WindowCompositionAttributeData data);
 
+        [DllImport("user32.dll", SetLastError = true)]
+        private static extern bool RegisterHotKey(IntPtr hWnd, int id, uint fsModifiers, uint vk);
+
+        [DllImport("user32.dll", SetLastError = true)]
+        private static extern bool UnregisterHotKey(IntPtr hWnd, int id);
+
+        [DllImport("user32.dll", SetLastError = true)]
+        private static extern bool SetWindowPos(IntPtr hWnd, IntPtr hWndInsertAfter, int X, int Y, int cx, int cy, uint uFlags);
+
         private const int WM_NCLBUTTONDOWN = 0x00A1;
         private const int HTCAPTION = 0x0002;
+        private const int WM_HOTKEY = 0x0312;
+        private const int HOTKEY_TOGGLE_SHELF = 0x4449;
+        private const uint MOD_ALT = 0x0001;
+        private const uint MOD_CONTROL = 0x0002;
+        private const uint MOD_SHIFT = 0x0004;
+        private const uint MOD_NOREPEAT = 0x4000;
+        private const uint VK_D = 0x44;
+        private static readonly IntPtr HWND_TOPMOST = new IntPtr(-1);
+        private const uint SWP_NOSIZE = 0x0001;
+        private const uint SWP_NOACTIVATE = 0x0010;
+        private const uint SWP_SHOWWINDOW = 0x0040;
         private const int WCA_ACCENT_POLICY = 19;
         private const int ACCENT_ENABLE_ACRYLICBLURBEHIND = 4;
         private const int MAX_MESSAGE_BYTES = 40 * 1024 * 1024;
 
         private static readonly object WriteLock = new object();
         private static readonly JavaScriptSerializer Json = new JavaScriptSerializer();
+        private static readonly BgWorkerManager BgWorker = new BgWorkerManager();
+        private static string CurrentBgMode = "original";
+        private static string CurrentEnhanceMode = "off";
+        private static string CurrentShortcut = "Ctrl+Alt+D";
+        private static uint CurrentHotKeyMods = MOD_CONTROL | MOD_ALT;
+        private static uint CurrentHotKeyVk = VK_D;
+        private static string CurrentThemeMode = "auto";
         private static Stream StdIn;
         private static Stream StdOut;
         private static ShelfForm Shelf;
@@ -66,6 +95,10 @@ namespace DragImageHelper
 
             Application.EnableVisualStyles();
             Application.SetCompatibleTextRenderingDefault(false);
+            Application.ApplicationExit += delegate
+            {
+                BgWorker.Shutdown();
+            };
 
             Shelf = new ShelfForm();
             IntPtr ensureHandle = Shelf.Handle;
@@ -115,6 +148,7 @@ namespace DragImageHelper
             }
             finally
             {
+                BgWorker.Shutdown();
                 try
                 {
                     if (Shelf != null && !Shelf.IsDisposed && Shelf.IsHandleCreated)
@@ -204,6 +238,591 @@ namespace DragImageHelper
             return null;
         }
 
+        internal static string NormalizeBgMode(string mode)
+        {
+            if (string.IsNullOrEmpty(mode))
+            {
+                return "original";
+            }
+            string clean = mode.Trim().ToLowerInvariant();
+            if (clean == "white" || clean == "transparent")
+            {
+                return clean;
+            }
+            return "original";
+        }
+
+        internal static string NormalizeEnhanceMode(string mode)
+        {
+            if (string.IsNullOrEmpty(mode))
+            {
+                return "off";
+            }
+            string clean = mode.Trim().ToLowerInvariant();
+            if (clean == "1x" || clean == "2x" || clean == "4x")
+            {
+                return clean;
+            }
+            return "off";
+        }
+
+        internal static string NormalizeThemeMode(string mode)
+        {
+            if (string.IsNullOrEmpty(mode))
+            {
+                return "auto";
+            }
+            string clean = mode.Trim().ToLowerInvariant();
+            if (clean == "dark" || clean == "light")
+            {
+                return clean;
+            }
+            return "auto";
+        }
+
+        internal static bool ResolveIsLightTheme(string mode)
+        {
+            string norm = NormalizeThemeMode(mode);
+            if (norm == "light")
+            {
+                return true;
+            }
+            if (norm == "dark")
+            {
+                return false;
+            }
+            try
+            {
+                object val = Registry.GetValue(
+                    @"HKEY_CURRENT_USER\Software\Microsoft\Windows\CurrentVersion\Themes\Personalize",
+                    "AppsUseLightTheme",
+                    0);
+                if (val != null)
+                {
+                    return Convert.ToInt32(val) == 1;
+                }
+            }
+            catch (Exception)
+            {
+                // Default to dark theme if registry read fails
+            }
+            return false;
+        }
+
+        internal static bool IsLightTheme
+        {
+            get { return ResolveIsLightTheme(CurrentThemeMode); }
+        }
+
+        internal static Color GetThemeSurfaceColor()
+        {
+            return IsLightTheme
+                ? Color.FromArgb(255, 243, 245, 250)
+                : Color.FromArgb(255, 18, 20, 27);
+        }
+
+        private static void NotifyChromeBgModeChanged(string mode)
+        {
+            try
+            {
+                Dictionary<string, object> evt = new Dictionary<string, object>();
+                evt["type"] = "BG_MODE_CHANGED";
+                evt["bgMode"] = NormalizeBgMode(mode);
+                SendResponse(evt);
+            }
+            catch (Exception)
+            {
+                // Ignore if stdout pipe is closed
+            }
+        }
+
+        private static void NotifyChromeEnhanceModeChanged(string mode)
+        {
+            try
+            {
+                Dictionary<string, object> evt = new Dictionary<string, object>();
+                evt["type"] = "ENHANCE_MODE_CHANGED";
+                evt["enhanceMode"] = NormalizeEnhanceMode(mode);
+                SendResponse(evt);
+            }
+            catch (Exception)
+            {
+                // Ignore if stdout pipe is closed
+            }
+        }
+
+        private static string GetBgWorkerScriptPath()
+        {
+            return Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "bg_worker.py");
+        }
+
+        private static string FindPythonExecutable()
+        {
+            string envPy = Environment.GetEnvironmentVariable("DRAGIMAGE_PYTHON");
+            if (!string.IsNullOrEmpty(envPy) && File.Exists(envPy))
+            {
+                return envPy;
+            }
+
+            string localApp = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
+            if (!string.IsNullOrEmpty(localApp))
+            {
+                string[] patterns = new string[]
+                {
+                    Path.Combine(localApp, "Python"),
+                    Path.Combine(localApp, "Programs\\Python")
+                };
+                string[] dirMasks = new string[] { "pythoncore-*", "Python*" };
+                for (int p = 0; p < patterns.Length; p++)
+                {
+                    if (Directory.Exists(patterns[p]))
+                    {
+                        try
+                        {
+                            string[] dirs = Directory.GetDirectories(patterns[p], dirMasks[p]);
+                            Array.Sort(dirs, StringComparer.OrdinalIgnoreCase);
+                            for (int i = dirs.Length - 1; i >= 0; i--)
+                            {
+                                string candidate = Path.Combine(dirs[i], "python.exe");
+                                if (File.Exists(candidate))
+                                {
+                                    return candidate;
+                                }
+                            }
+                        }
+                        catch (Exception)
+                        {
+                            // Ignore inaccessible folders
+                        }
+                    }
+                }
+            }
+
+            try
+            {
+                string[] rootDirs = Directory.GetDirectories("C:\\", "Python*");
+                Array.Sort(rootDirs, StringComparer.OrdinalIgnoreCase);
+                for (int i = rootDirs.Length - 1; i >= 0; i--)
+                {
+                    string candidate = Path.Combine(rootDirs[i], "python.exe");
+                    if (File.Exists(candidate))
+                    {
+                        return candidate;
+                    }
+                }
+            }
+            catch (Exception)
+            {
+                // Ignore inaccessible root dirs
+            }
+
+            string pathEnv = Environment.GetEnvironmentVariable("PATH");
+            if (!string.IsNullOrEmpty(pathEnv))
+            {
+                string[] entries = pathEnv.Split(';');
+                for (int i = 0; i < entries.Length; i++)
+                {
+                    string dir = entries[i].Trim().Trim('"');
+                    if (string.IsNullOrEmpty(dir)) continue;
+                    if (dir.IndexOf("\\WindowsApps", StringComparison.OrdinalIgnoreCase) >= 0) continue;
+                    try
+                    {
+                        string candidate = Path.Combine(dir, "python.exe");
+                        if (File.Exists(candidate))
+                        {
+                            return candidate;
+                        }
+                    }
+                    catch (Exception)
+                    {
+                        // Ignore invalid PATH entry
+                    }
+                }
+            }
+
+            return null;
+        }
+
+        internal static bool IsBgAvailable()
+        {
+            string py = FindPythonExecutable();
+            if (string.IsNullOrEmpty(py))
+            {
+                return false;
+            }
+            return File.Exists(GetBgWorkerScriptPath());
+        }
+
+        private sealed class BgJob
+        {
+            public string Id;
+            public string InputPath;
+            public string OutputPath;
+            public string Mode;
+            public string EnhanceMode;
+            public volatile bool Cancelled;
+            public DateTime StartedUtc;
+            public Action OnStart;
+            public Action<string, int> OnProgress;
+            public Action<bool, string, string> OnComplete;
+        }
+
+        private sealed class BgWorkerManager
+        {
+            private readonly object _lock = new object();
+            private readonly Queue<BgJob> _queue = new Queue<BgJob>();
+            private Thread _thread;
+            private bool _shuttingDown;
+            private Process _proc;
+            private StreamWriter _stdinWriter;
+            private StreamReader _stdoutReader;
+            private bool _modelReady;
+            private double _avgSeconds = 3.0;
+            private DateTime _lastActivityUtc = DateTime.UtcNow;
+
+            public double EstimatedSeconds
+            {
+                get
+                {
+                    lock (_lock)
+                    {
+                        return _avgSeconds;
+                    }
+                }
+            }
+
+            public bool IsModelReady
+            {
+                get
+                {
+                    lock (_lock)
+                    {
+                        return _modelReady;
+                    }
+                }
+            }
+
+            public void Enqueue(BgJob job)
+            {
+                if (job == null) return;
+                lock (_lock)
+                {
+                    if (_shuttingDown) return;
+                    _queue.Enqueue(job);
+                    if (_thread == null)
+                    {
+                        _thread = new Thread(WorkerLoop);
+                        _thread.IsBackground = true;
+                        _thread.Start();
+                    }
+                    Monitor.PulseAll(_lock);
+                }
+            }
+
+            public void Shutdown()
+            {
+                lock (_lock)
+                {
+                    _shuttingDown = true;
+                    while (_queue.Count > 0)
+                    {
+                        BgJob dropped = _queue.Dequeue();
+                        dropped.Cancelled = true;
+                    }
+                    Monitor.PulseAll(_lock);
+                }
+                StopWorkerProcess();
+            }
+
+            private void WorkerLoop()
+            {
+                while (true)
+                {
+                    BgJob job = null;
+                    lock (_lock)
+                    {
+                        while (_queue.Count == 0 && !_shuttingDown)
+                        {
+                            Monitor.Wait(_lock, 15000);
+                            if (_queue.Count == 0 && !_shuttingDown && _proc != null)
+                            {
+                                if ((DateTime.UtcNow - _lastActivityUtc).TotalMinutes >= 5.0)
+                                {
+                                    StopWorkerProcess();
+                                }
+                            }
+                        }
+                        if (_shuttingDown)
+                        {
+                            break;
+                        }
+                        if (_queue.Count > 0)
+                        {
+                            job = _queue.Dequeue();
+                        }
+                    }
+
+                    if (job == null || job.Cancelled)
+                    {
+                        continue;
+                    }
+
+                    ProcessOneJob(job);
+                }
+
+                StopWorkerProcess();
+            }
+
+            private bool EnsureWorkerStarted(BgJob job, out string errorMsg)
+            {
+                errorMsg = null;
+                if (_proc != null && !_proc.HasExited && _stdinWriter != null && _stdoutReader != null)
+                {
+                    return true;
+                }
+
+                StopWorkerProcess();
+
+                string pythonExe = FindPythonExecutable();
+                string scriptPath = GetBgWorkerScriptPath();
+                if (string.IsNullOrEmpty(pythonExe))
+                {
+                    errorMsg = "No se encontro Python instalado";
+                    return false;
+                }
+                if (!File.Exists(scriptPath))
+                {
+                    errorMsg = "No se encontro bg_worker.py";
+                    return false;
+                }
+
+                try
+                {
+                    ProcessStartInfo psi = new ProcessStartInfo();
+                    psi.FileName = pythonExe;
+                    psi.Arguments = "-u \"" + scriptPath + "\"";
+                    psi.WorkingDirectory = Path.GetDirectoryName(scriptPath);
+                    psi.UseShellExecute = false;
+                    psi.CreateNoWindow = true;
+                    psi.RedirectStandardInput = true;
+                    psi.RedirectStandardOutput = true;
+                    psi.RedirectStandardError = true;
+                    psi.StandardOutputEncoding = Encoding.UTF8;
+                    psi.StandardErrorEncoding = Encoding.UTF8;
+                    psi.EnvironmentVariables["PYTHONUTF8"] = "1";
+                    psi.EnvironmentVariables["ORT_LOGGING_LEVEL"] = "3";
+
+                    Process proc = new Process();
+                    proc.StartInfo = psi;
+                    proc.ErrorDataReceived += delegate { /* Drain stderr so child never blocks */ };
+                    proc.Start();
+                    proc.BeginErrorReadLine();
+
+                    _proc = proc;
+                    _stdinWriter = new StreamWriter(proc.StandardInput.BaseStream, new UTF8Encoding(false));
+                    _stdinWriter.AutoFlush = true;
+                    _stdoutReader = proc.StandardOutput;
+                    lock (_lock)
+                    {
+                        _modelReady = false;
+                    }
+
+                    if (job.OnProgress != null)
+                    {
+                        job.OnProgress("loading_model", 12);
+                    }
+                    return true;
+                }
+                catch (Exception ex)
+                {
+                    errorMsg = ex.Message;
+                    StopWorkerProcess();
+                    return false;
+                }
+            }
+
+            private void ProcessOneJob(BgJob job)
+            {
+                if (job.OnStart != null)
+                {
+                    job.OnStart();
+                }
+
+                string startErr;
+                if (!EnsureWorkerStarted(job, out startErr))
+                {
+                    if (job.OnComplete != null)
+                    {
+                        job.OnComplete(false, null, startErr);
+                    }
+                    return;
+                }
+
+                try
+                {
+                    Dictionary<string, object> req = new Dictionary<string, object>();
+                    req["id"] = job.Id;
+                    req["input"] = job.InputPath;
+                    req["output"] = job.OutputPath;
+                    req["mode"] = job.Mode;
+                    req["enhance"] = string.IsNullOrEmpty(job.EnhanceMode) ? "off" : job.EnhanceMode;
+                    string jsonLine = Json.Serialize(req);
+                    _stdinWriter.WriteLine(jsonLine);
+                    _lastActivityUtc = DateTime.UtcNow;
+
+                    while (true)
+                    {
+                        string line = _stdoutReader.ReadLine();
+                        if (line == null)
+                        {
+                            StopWorkerProcess();
+                            if (job.OnComplete != null)
+                            {
+                                job.OnComplete(false, null, "El proceso de IA se cerro inesperadamente");
+                            }
+                            return;
+                        }
+
+                        if (string.IsNullOrEmpty(line.Trim()))
+                        {
+                            continue;
+                        }
+
+                        Dictionary<string, object> evt = null;
+                        try
+                        {
+                            evt = Json.Deserialize<Dictionary<string, object>>(line);
+                        }
+                        catch (Exception)
+                        {
+                            continue;
+                        }
+
+                        string evtName = GetString(evt, "event");
+                        if (evtName == "loading_model")
+                        {
+                            if (!job.Cancelled && job.OnProgress != null)
+                            {
+                                job.OnProgress("loading_model", 12);
+                            }
+                        }
+                        else if (evtName == "ready")
+                        {
+                            lock (_lock)
+                            {
+                                _modelReady = true;
+                            }
+                            if (!job.Cancelled && job.OnProgress != null)
+                            {
+                                job.OnProgress("mask", 20);
+                            }
+                        }
+                        else if (evtName == "progress")
+                        {
+                            if (GetString(evt, "id") == job.Id && !job.Cancelled && job.OnProgress != null)
+                            {
+                                int? pct = GetNullableInt(evt, "pct");
+                                job.OnProgress(GetString(evt, "stage"), pct.HasValue ? pct.Value : 50);
+                            }
+                        }
+                        else if (evtName == "done")
+                        {
+                            if (GetString(evt, "id") == job.Id)
+                            {
+                                bool ok = GetBool(evt, "ok", false);
+                                string output = GetString(evt, "output");
+                                string err = GetString(evt, "error");
+                                object elapsedObj;
+                                if (ok && evt.TryGetValue("elapsed", out elapsedObj) && elapsedObj != null)
+                                {
+                                    try
+                                    {
+                                        double elapsed = Convert.ToDouble(elapsedObj);
+                                        if (elapsed > 0.1)
+                                        {
+                                            lock (_lock)
+                                            {
+                                                _avgSeconds = (_avgSeconds * 0.6) + (elapsed * 0.4);
+                                            }
+                                        }
+                                    }
+                                    catch (Exception)
+                                    {
+                                        // Ignore invalid elapsed metric
+                                    }
+                                }
+                                _lastActivityUtc = DateTime.UtcNow;
+                                if (job.OnComplete != null)
+                                {
+                                    job.OnComplete(ok, output, err);
+                                }
+                                return;
+                            }
+                        }
+                    }
+                }
+                catch (Exception ex)
+                {
+                    StopWorkerProcess();
+                    if (job.OnComplete != null)
+                    {
+                        job.OnComplete(false, null, ex.Message);
+                    }
+                }
+            }
+
+            private void StopWorkerProcess()
+            {
+                try
+                {
+                    if (_stdinWriter != null)
+                    {
+                        try
+                        {
+                            _stdinWriter.WriteLine("{\"cmd\":\"quit\"}");
+                        }
+                        catch (Exception)
+                        {
+                            // Ignore pipe error
+                        }
+                        try { _stdinWriter.Close(); } catch (Exception) { }
+                        _stdinWriter = null;
+                    }
+                    if (_stdoutReader != null)
+                    {
+                        try { _stdoutReader.Close(); } catch (Exception) { }
+                        _stdoutReader = null;
+                    }
+                    if (_proc != null)
+                    {
+                        try
+                        {
+                            if (!_proc.HasExited)
+                            {
+                                if (!_proc.WaitForExit(900))
+                                {
+                                    _proc.Kill();
+                                }
+                            }
+                        }
+                        catch (Exception)
+                        {
+                            // Ignore process cleanup error
+                        }
+                        try { _proc.Dispose(); } catch (Exception) { }
+                        _proc = null;
+                    }
+                }
+                finally
+                {
+                    lock (_lock)
+                    {
+                        _modelReady = false;
+                    }
+                }
+            }
+        }
+
         private static void HandleMessage(string rawJson)
         {
             string reqId = string.Empty;
@@ -220,7 +839,121 @@ namespace DragImageHelper
                     pong["type"] = "PONG";
                     pong["id"] = reqId;
                     pong["version"] = "2.0.0";
+                    pong["bgMode"] = CurrentBgMode;
+                    pong["enhanceMode"] = CurrentEnhanceMode;
+                    pong["bgAvailable"] = IsBgAvailable();
+                    pong["hotKeyRegistered"] = (Shelf != null && Shelf.HotKeyRegistered);
+                    pong["shortcut"] = CurrentShortcut;
+                    pong["themeMode"] = CurrentThemeMode;
+                    pong["effectiveTheme"] = IsLightTheme ? "light" : "dark";
                     SendResponse(pong);
+                    return;
+                }
+
+                if (msgType == "SET_HOTKEY")
+                {
+                    int? modsOpt = GetNullableInt(msg, "mods");
+                    int? vkOpt = GetNullableInt(msg, "vk");
+                    string label = GetString(msg, "shortcut");
+                    bool registered = false;
+                    if (modsOpt.HasValue && vkOpt.HasValue && modsOpt.Value > 0 && vkOpt.Value > 0)
+                    {
+                        string nextLabel = string.IsNullOrEmpty(label) ? CurrentShortcut : label.Trim();
+                        uint nextMods = (uint)modsOpt.Value & (MOD_ALT | MOD_CONTROL | MOD_SHIFT);
+                        uint nextVk = (uint)vkOpt.Value;
+                        if (Shelf != null && !Shelf.IsDisposed && Shelf.IsHandleCreated)
+                        {
+                            Shelf.Invoke(new MethodInvoker(delegate
+                            {
+                                registered = Shelf.SetHotKey(nextMods, nextVk, nextLabel);
+                            }));
+                        }
+                        else
+                        {
+                            CurrentHotKeyMods = nextMods;
+                            CurrentHotKeyVk = nextVk;
+                            CurrentShortcut = nextLabel;
+                        }
+                    }
+                    Dictionary<string, object> hkRes = new Dictionary<string, object>();
+                    hkRes["ok"] = true;
+                    hkRes["type"] = "HOTKEY_SET";
+                    hkRes["id"] = reqId;
+                    hkRes["shortcut"] = CurrentShortcut;
+                    hkRes["registered"] = registered;
+                    hkRes["conflict"] = !registered;
+                    SendResponse(hkRes);
+                    return;
+                }
+
+                if (msgType == "SET_THEME")
+                {
+                    string theme = NormalizeThemeMode(GetString(msg, "themeMode"));
+                    CurrentThemeMode = theme;
+                    if (Shelf != null && !Shelf.IsDisposed && Shelf.IsHandleCreated)
+                    {
+                        Shelf.Invoke(new MethodInvoker(delegate
+                        {
+                            Shelf.ApplyTheme();
+                        }));
+                    }
+                    Dictionary<string, object> thRes = new Dictionary<string, object>();
+                    thRes["ok"] = true;
+                    thRes["type"] = "THEME_SET";
+                    thRes["id"] = reqId;
+                    thRes["themeMode"] = CurrentThemeMode;
+                    thRes["effectiveTheme"] = IsLightTheme ? "light" : "dark";
+                    SendResponse(thRes);
+                    return;
+                }
+
+                if (msgType == "SET_BG_MODE")
+                {
+                    string mode = NormalizeBgMode(GetString(msg, "bgMode"));
+                    CurrentBgMode = mode;
+                    string reqEnh = GetString(msg, "enhanceMode");
+                    if (!string.IsNullOrEmpty(reqEnh))
+                    {
+                        CurrentEnhanceMode = NormalizeEnhanceMode(reqEnh);
+                    }
+                    if (Shelf != null && !Shelf.IsDisposed && Shelf.IsHandleCreated)
+                    {
+                        Shelf.BeginInvoke(new MethodInvoker(delegate
+                        {
+                            Shelf.SetBgModeFromHost(mode);
+                            if (!string.IsNullOrEmpty(reqEnh))
+                            {
+                                Shelf.SetEnhanceModeFromHost(CurrentEnhanceMode);
+                            }
+                        }));
+                    }
+                    Dictionary<string, object> modeRes = new Dictionary<string, object>();
+                    modeRes["ok"] = true;
+                    modeRes["type"] = "BG_MODE_SET";
+                    modeRes["id"] = reqId;
+                    modeRes["bgMode"] = mode;
+                    modeRes["enhanceMode"] = CurrentEnhanceMode;
+                    SendResponse(modeRes);
+                    return;
+                }
+
+                if (msgType == "SET_ENHANCE_MODE")
+                {
+                    string enhance = NormalizeEnhanceMode(GetString(msg, "enhanceMode"));
+                    CurrentEnhanceMode = enhance;
+                    if (Shelf != null && !Shelf.IsDisposed && Shelf.IsHandleCreated)
+                    {
+                        Shelf.BeginInvoke(new MethodInvoker(delegate
+                        {
+                            Shelf.SetEnhanceModeFromHost(enhance);
+                        }));
+                    }
+                    Dictionary<string, object> enhRes = new Dictionary<string, object>();
+                    enhRes["ok"] = true;
+                    enhRes["type"] = "ENHANCE_MODE_SET";
+                    enhRes["id"] = reqId;
+                    enhRes["enhanceMode"] = enhance;
+                    SendResponse(enhRes);
                     return;
                 }
 
@@ -228,6 +961,10 @@ namespace DragImageHelper
                 {
                     string filename = GetString(msg, "filename");
                     string base64 = GetString(msg, "base64");
+                    string reqMode = GetString(msg, "bgMode");
+                    string reqEnhance = GetString(msg, "enhanceMode");
+                    string effectiveMode = string.IsNullOrEmpty(reqMode) ? CurrentBgMode : NormalizeBgMode(reqMode);
+                    string effectiveEnhance = string.IsNullOrEmpty(reqEnhance) ? CurrentEnhanceMode : NormalizeEnhanceMode(reqEnhance);
                     bool addToShelf = GetBool(msg, "addToShelf", true);
                     bool showShelf = GetBool(msg, "showShelf", false);
                     int? x = GetNullableInt(msg, "x");
@@ -241,7 +978,7 @@ namespace DragImageHelper
                         {
                             if (addToShelf)
                             {
-                                Shelf.AddFile(stagedPath);
+                                Shelf.AddFile(stagedPath, effectiveMode, effectiveEnhance);
                             }
                             if (showShelf)
                             {
@@ -255,6 +992,9 @@ namespace DragImageHelper
                     staged["type"] = "STAGED";
                     staged["id"] = reqId;
                     staged["path"] = stagedPath;
+                    staged["bgMode"] = effectiveMode;
+                    staged["enhanceMode"] = effectiveEnhance;
+                    staged["processing"] = (effectiveMode != "original" || effectiveEnhance != "off") && IsBgAvailable();
                     SendResponse(staged);
                     return;
                 }
@@ -293,21 +1033,16 @@ namespace DragImageHelper
                 {
                     int? x = GetNullableInt(msg, "x");
                     int? y = GetNullableInt(msg, "y");
-                    Shelf.BeginInvoke(new MethodInvoker(delegate
+                    bool newVisible = false;
+                    Shelf.Invoke(new MethodInvoker(delegate
                     {
-                        if (Shelf.Visible)
-                        {
-                            Shelf.Hide();
-                        }
-                        else
-                        {
-                            Shelf.ShowShelfAt(x, y);
-                        }
+                        newVisible = Shelf.ToggleShelf(x, y);
                     }));
                     Dictionary<string, object> toggled = new Dictionary<string, object>();
                     toggled["ok"] = true;
                     toggled["type"] = "SHELF_TOGGLED";
                     toggled["id"] = reqId;
+                    toggled["visible"] = newVisible;
                     SendResponse(toggled);
                     return;
                 }
@@ -442,19 +1177,26 @@ namespace DragImageHelper
 
         private static void DrawDiagonalGlassBorder(Graphics g, GraphicsPath path, RectangleF rect, int alphaStart, int alphaMid, int alphaEnd)
         {
+            Color rimBase = IsLightTheme ? Color.FromArgb(15, 23, 42) : Color.White;
+            if (IsLightTheme)
+            {
+                alphaStart = Math.Min(110, Math.Max(26, alphaStart / 2));
+                alphaMid = Math.Min(55, Math.Max(16, alphaMid / 2));
+                alphaEnd = Math.Min(85, Math.Max(22, alphaEnd / 2));
+            }
             using (LinearGradientBrush rimBrush = new LinearGradientBrush(
                 rect,
-                Color.FromArgb(alphaStart, 255, 255, 255),
-                Color.FromArgb(alphaEnd, 255, 255, 255),
+                Color.FromArgb(alphaStart, rimBase),
+                Color.FromArgb(alphaEnd, rimBase),
                 45f))
             {
                 ColorBlend cb = new ColorBlend(3);
                 cb.Positions = new float[] { 0f, 0.48f, 1f };
                 cb.Colors = new Color[]
                 {
-                    Color.FromArgb(alphaStart, 255, 255, 255),
-                    Color.FromArgb(alphaMid, 255, 255, 255),
-                    Color.FromArgb(alphaEnd, 255, 255, 255)
+                    Color.FromArgb(alphaStart, rimBase),
+                    Color.FromArgb(alphaMid, rimBase),
+                    Color.FromArgb(alphaEnd, rimBase)
                 };
                 rimBrush.InterpolationColors = cb;
                 using (Pen rimPen = new Pen(rimBrush, 1f))
@@ -537,6 +1279,7 @@ namespace DragImageHelper
                 RectangleF rect = new RectangleF(0.5f, 0.5f, this.Width - 1.5f, this.Height - 1.5f);
                 float radius = IsCircular ? Math.Min(rect.Width, rect.Height) / 2f : Math.Min(rect.Height / 2f, 13f);
 
+                bool light = IsLightTheme;
                 Color topColor;
                 Color bottomColor;
                 Color textColor;
@@ -546,9 +1289,9 @@ namespace DragImageHelper
 
                 if (!this.Enabled)
                 {
-                    topColor = Color.FromArgb(20, 255, 255, 255);
-                    bottomColor = Color.FromArgb(10, 255, 255, 255);
-                    textColor = Color.FromArgb(140, 148, 163, 184);
+                    topColor = light ? Color.FromArgb(20, 15, 23, 42) : Color.FromArgb(20, 255, 255, 255);
+                    bottomColor = light ? Color.FromArgb(10, 15, 23, 42) : Color.FromArgb(10, 255, 255, 255);
+                    textColor = light ? Color.FromArgb(145, 71, 85, 105) : Color.FromArgb(140, 148, 163, 184);
                     rimStart = 36;
                     rimMid = 12;
                     rimEnd = 22;
@@ -557,9 +1300,9 @@ namespace DragImageHelper
                 {
                     topColor = _pressed
                         ? Color.FromArgb(190, 255, 69, 58)
-                        : (_hovered ? Color.FromArgb(155, 255, 69, 58) : Color.FromArgb(38, 255, 255, 255));
-                    bottomColor = _hovered ? Color.FromArgb(115, 215, 45, 38) : Color.FromArgb(16, 255, 255, 255);
-                    textColor = _hovered ? Color.White : Color.FromArgb(245, 245, 247);
+                        : (_hovered ? Color.FromArgb(155, 255, 69, 58) : (light ? Color.FromArgb(26, 15, 23, 42) : Color.FromArgb(38, 255, 255, 255)));
+                    bottomColor = _hovered ? Color.FromArgb(115, 215, 45, 38) : (light ? Color.FromArgb(14, 15, 23, 42) : Color.FromArgb(16, 255, 255, 255));
+                    textColor = _hovered ? Color.White : (light ? Color.FromArgb(30, 41, 59) : Color.FromArgb(245, 245, 247));
                     if (_hovered)
                     {
                         rimStart = 180;
@@ -572,8 +1315,8 @@ namespace DragImageHelper
                     // Restrained Apple iOS System Blue (#0A84FF) liquid glass pill
                     topColor = _pressed
                         ? Color.FromArgb(230, 0, 110, 230)
-                        : (_hovered ? Color.FromArgb(230, 32, 148, 255) : Color.FromArgb(200, 10, 132, 255));
-                    bottomColor = _hovered ? Color.FromArgb(200, 10, 115, 235) : Color.FromArgb(175, 0, 102, 214);
+                        : (_hovered ? Color.FromArgb(230, 32, 148, 255) : Color.FromArgb(210, 10, 132, 255));
+                    bottomColor = _hovered ? Color.FromArgb(205, 10, 115, 235) : Color.FromArgb(185, 0, 102, 214);
                     textColor = Color.White;
                     rimStart = 195;
                     rimMid = 65;
@@ -581,11 +1324,22 @@ namespace DragImageHelper
                 }
                 else
                 {
-                    topColor = _pressed
-                        ? Color.FromArgb(72, 255, 255, 255)
-                        : (_hovered ? Color.FromArgb(56, 255, 255, 255) : Color.FromArgb(32, 255, 255, 255));
-                    bottomColor = _hovered ? Color.FromArgb(26, 255, 255, 255) : Color.FromArgb(14, 255, 255, 255);
-                    textColor = Color.FromArgb(248, 250, 252);
+                    if (light)
+                    {
+                        topColor = _pressed
+                            ? Color.FromArgb(46, 15, 23, 42)
+                            : (_hovered ? Color.FromArgb(32, 15, 23, 42) : Color.FromArgb(215, 255, 255, 255));
+                        bottomColor = _hovered ? Color.FromArgb(20, 15, 23, 42) : Color.FromArgb(180, 241, 245, 249);
+                        textColor = Color.FromArgb(15, 23, 42);
+                    }
+                    else
+                    {
+                        topColor = _pressed
+                            ? Color.FromArgb(72, 255, 255, 255)
+                            : (_hovered ? Color.FromArgb(56, 255, 255, 255) : Color.FromArgb(32, 255, 255, 255));
+                        bottomColor = _hovered ? Color.FromArgb(26, 255, 255, 255) : Color.FromArgb(14, 255, 255, 255);
+                        textColor = Color.FromArgb(248, 250, 252);
+                    }
                 }
 
                 using (GraphicsPath path = CreateRoundedRect(rect, radius))
@@ -599,7 +1353,8 @@ namespace DragImageHelper
 
                 if (this.Enabled)
                 {
-                    using (Pen glossPen = new Pen(Color.FromArgb(105, 255, 255, 255), 1f))
+                    int glossA = light ? 185 : 105;
+                    using (Pen glossPen = new Pen(Color.FromArgb(glossA, 255, 255, 255), 1f))
                     {
                         g.DrawLine(glossPen, rect.Left + 5f, rect.Top + 1f, rect.Right - 5f, rect.Top + 1f);
                     }
@@ -664,9 +1419,11 @@ namespace DragImageHelper
                     g.DrawLine(glyph, 25f, 23.2f, 29.2f, 27.4f);
                 }
 
+                bool light = IsLightTheme;
+
                 // Crisp title
                 using (Font titleFont = new Font("Segoe UI", 10f, FontStyle.Bold))
-                using (Brush titleBrush = new SolidBrush(Color.FromArgb(248, 250, 252)))
+                using (Brush titleBrush = new SolidBrush(light ? Color.FromArgb(15, 23, 42) : Color.FromArgb(248, 250, 252)))
                 {
                     g.DrawString("DragImage", titleFont, titleBrush, 41f, 13.5f);
                 }
@@ -675,18 +1432,18 @@ namespace DragImageHelper
                 RectangleF pillRect = new RectangleF(121f, 13.5f, 28f, 19f);
                 using (GraphicsPath pillPath = CreateRoundedRect(pillRect, 9.5f))
                 {
-                    using (Brush pillBg = new SolidBrush(Color.FromArgb(34, 255, 255, 255)))
+                    using (Brush pillBg = new SolidBrush(light ? Color.FromArgb(24, 15, 23, 42) : Color.FromArgb(34, 255, 255, 255)))
                     {
                         g.FillPath(pillBg, pillPath);
                     }
-                    using (Pen pillBorder = new Pen(Color.FromArgb(65, 255, 255, 255), 1f))
+                    using (Pen pillBorder = new Pen(light ? Color.FromArgb(45, 15, 23, 42) : Color.FromArgb(65, 255, 255, 255), 1f))
                     {
                         g.DrawPath(pillBorder, pillPath);
                     }
                 }
 
                 using (Font countFont = new Font("Segoe UI", 8f, FontStyle.Bold))
-                using (Brush countBrush = new SolidBrush(Color.FromArgb(226, 232, 240)))
+                using (Brush countBrush = new SolidBrush(light ? Color.FromArgb(51, 65, 85) : Color.FromArgb(226, 232, 240)))
                 using (StringFormat sf = new StringFormat())
                 {
                     sf.Alignment = StringAlignment.Center;
@@ -696,9 +1453,308 @@ namespace DragImageHelper
             }
         }
 
+        private sealed class GlassModeBar : Panel
+        {
+            private static readonly string[] BgLabels = new string[] { "Original", "Blanco", "Sin fondo" };
+            private static readonly string[] BgModes = new string[] { "original", "white", "transparent" };
+            private static readonly string[] EnhLabels = new string[] { "Off", "1x", "2x", "4x" };
+            private static readonly string[] EnhModes = new string[] { "off", "1x", "2x", "4x" };
+
+            private int _hoverRow = -1;
+            private int _hoverIndex = -1;
+            public string SelectedMode = "original";
+            public string SelectedEnhance = "off";
+            public event Action<string> ModeSelected;
+            public event Action<string> EnhanceSelected;
+
+            public GlassModeBar()
+            {
+                this.SetStyle(
+                    ControlStyles.SupportsTransparentBackColor |
+                    ControlStyles.AllPaintingInWmPaint |
+                    ControlStyles.UserPaint |
+                    ControlStyles.OptimizedDoubleBuffer,
+                    true
+                );
+                this.BackColor = Color.Transparent;
+                this.Dock = DockStyle.Top;
+                this.Height = 68;
+                this.Cursor = Cursors.Hand;
+                this.TabStop = false;
+            }
+
+            private RectangleF GetBgCapsuleRect()
+            {
+                return new RectangleF(12f, 4f, Math.Max(60f, this.Width - 24f), 27f);
+            }
+
+            private RectangleF GetBgSegmentRect(int index)
+            {
+                RectangleF cap = GetBgCapsuleRect();
+                float innerW = cap.Width - 6f;
+                float segW = innerW / 3f;
+                return new RectangleF(cap.X + 3f + (index * segW), cap.Y + 3f, segW, cap.Height - 6f);
+            }
+
+            private RectangleF GetEnhLabelRect()
+            {
+                return new RectangleF(12f, 36f, 26f, 25f);
+            }
+
+            private RectangleF GetEnhCapsuleRect()
+            {
+                return new RectangleF(42f, 36f, Math.Max(80f, this.Width - 54f), 25f);
+            }
+
+            private RectangleF GetEnhSegmentRect(int index)
+            {
+                RectangleF cap = GetEnhCapsuleRect();
+                float innerW = cap.Width - 6f;
+                float segW = innerW / 4f;
+                return new RectangleF(cap.X + 3f + (index * segW), cap.Y + 3f, segW, cap.Height - 6f);
+            }
+
+            private void HitTest(Point pt, out int row, out int index)
+            {
+                for (int i = 0; i < 3; i++)
+                {
+                    if (GetBgSegmentRect(i).Contains(pt))
+                    {
+                        row = 0;
+                        index = i;
+                        return;
+                    }
+                }
+                for (int i = 0; i < 4; i++)
+                {
+                    if (GetEnhSegmentRect(i).Contains(pt))
+                    {
+                        row = 1;
+                        index = i;
+                        return;
+                    }
+                }
+                row = -1;
+                index = -1;
+            }
+
+            protected override void OnMouseMove(MouseEventArgs e)
+            {
+                int row;
+                int hit;
+                HitTest(e.Location, out row, out hit);
+                if (row != _hoverRow || hit != _hoverIndex)
+                {
+                    _hoverRow = row;
+                    _hoverIndex = hit;
+                    this.Invalidate();
+                }
+                base.OnMouseMove(e);
+            }
+
+            protected override void OnMouseLeave(EventArgs e)
+            {
+                if (_hoverRow != -1 || _hoverIndex != -1)
+                {
+                    _hoverRow = -1;
+                    _hoverIndex = -1;
+                    this.Invalidate();
+                }
+                base.OnMouseLeave(e);
+            }
+
+            protected override void OnMouseDown(MouseEventArgs e)
+            {
+                if (e.Button == MouseButtons.Left)
+                {
+                    int row;
+                    int hit;
+                    HitTest(e.Location, out row, out hit);
+                    if (row == 0 && hit >= 0 && hit < BgModes.Length)
+                    {
+                        string mode = BgModes[hit];
+                        SelectedMode = mode;
+                        this.Invalidate();
+                        if (ModeSelected != null)
+                        {
+                            ModeSelected(mode);
+                        }
+                    }
+                    else if (row == 1 && hit >= 0 && hit < EnhModes.Length)
+                    {
+                        string enh = EnhModes[hit];
+                        SelectedEnhance = enh;
+                        this.Invalidate();
+                        if (EnhanceSelected != null)
+                        {
+                            EnhanceSelected(enh);
+                        }
+                    }
+                }
+                base.OnMouseDown(e);
+            }
+
+            protected override void OnPaint(PaintEventArgs e)
+            {
+                Graphics g = e.Graphics;
+                g.SmoothingMode = SmoothingMode.AntiAlias;
+                g.TextRenderingHint = TextRenderingHint.AntiAliasGridFit;
+                bool light = IsLightTheme;
+                Color capBgColor = light ? Color.FromArgb(225, 229, 234, 243) : Color.FromArgb(145, 10, 12, 18);
+
+                RectangleF bgCap = GetBgCapsuleRect();
+                using (GraphicsPath capPath = CreateRoundedRect(bgCap, 13.5f))
+                {
+                    using (Brush capBg = new SolidBrush(capBgColor))
+                    {
+                        g.FillPath(capBg, capPath);
+                    }
+                    DrawDiagonalGlassBorder(g, capPath, bgCap, 110, 22, 58);
+                }
+
+                RectangleF enhLabel = GetEnhLabelRect();
+                using (GraphicsPath lblPath = CreateRoundedRect(enhLabel, 8f))
+                {
+                    using (Brush lblDark = new SolidBrush(light ? Color.FromArgb(220, 229, 234, 243) : Color.FromArgb(125, 10, 12, 18)))
+                    {
+                        g.FillPath(lblDark, lblPath);
+                    }
+                    DrawDiagonalGlassBorder(g, lblPath, enhLabel, 95, 20, 50);
+                }
+
+                RectangleF enhCap = GetEnhCapsuleRect();
+                using (GraphicsPath enhPath = CreateRoundedRect(enhCap, 12.5f))
+                {
+                    using (Brush capBg = new SolidBrush(capBgColor))
+                    {
+                        g.FillPath(capBg, enhPath);
+                    }
+                    DrawDiagonalGlassBorder(g, enhPath, enhCap, 110, 22, 58);
+                }
+
+                using (Font segFont = new Font("Segoe UI", 8f, FontStyle.Bold))
+                using (Font enhFont = new Font("Segoe UI", 7.75f, FontStyle.Bold))
+                using (StringFormat sf = new StringFormat())
+                {
+                    sf.Alignment = StringAlignment.Center;
+                    sf.LineAlignment = StringAlignment.Center;
+
+                    Color iaColor = string.Equals(SelectedEnhance, "off", StringComparison.OrdinalIgnoreCase)
+                        ? (light ? Color.FromArgb(71, 85, 105) : Color.FromArgb(175, 190, 210))
+                        : (light ? Color.FromArgb(5, 150, 105) : Color.FromArgb(110, 231, 183));
+                    using (Brush iaBrush = new SolidBrush(iaColor))
+                    {
+                        g.DrawString("IA", enhFont, iaBrush, enhLabel, sf);
+                    }
+
+                    for (int i = 0; i < 3; i++)
+                    {
+                        RectangleF seg = GetBgSegmentRect(i);
+                        bool active = string.Equals(SelectedMode, BgModes[i], StringComparison.OrdinalIgnoreCase);
+                        bool hovered = (_hoverRow == 0 && _hoverIndex == i);
+
+                        if (active)
+                        {
+                            using (GraphicsPath segPath = CreateRoundedRect(seg, 10.5f))
+                            {
+                                using (LinearGradientBrush activeBg = new LinearGradientBrush(
+                                    seg,
+                                    Color.FromArgb(230, 32, 148, 255),
+                                    Color.FromArgb(205, 10, 132, 255),
+                                    90f))
+                                {
+                                    g.FillPath(activeBg, segPath);
+                                }
+                                DrawDiagonalGlassBorder(g, segPath, seg, 195, 65, 125);
+                            }
+                        }
+                        else if (hovered)
+                        {
+                            using (GraphicsPath segPath = CreateRoundedRect(seg, 10.5f))
+                            using (Brush hoverBg = new SolidBrush(light ? Color.FromArgb(22, 15, 23, 42) : Color.FromArgb(30, 255, 255, 255)))
+                            {
+                                g.FillPath(hoverBg, segPath);
+                            }
+                        }
+
+                        Color textCol = active
+                            ? Color.White
+                            : (hovered ? (light ? Color.FromArgb(15, 23, 42) : Color.FromArgb(248, 250, 252))
+                                       : (light ? Color.FromArgb(71, 85, 105) : Color.FromArgb(190, 200, 216)));
+                        using (Brush tb = new SolidBrush(textCol))
+                        {
+                            g.DrawString(BgLabels[i], segFont, tb, seg, sf);
+                        }
+                    }
+
+                    for (int i = 0; i < 4; i++)
+                    {
+                        RectangleF seg = GetEnhSegmentRect(i);
+                        bool active = string.Equals(SelectedEnhance, EnhModes[i], StringComparison.OrdinalIgnoreCase);
+                        bool hovered = (_hoverRow == 1 && _hoverIndex == i);
+
+                        if (active)
+                        {
+                            using (GraphicsPath segPath = CreateRoundedRect(seg, 9.5f))
+                            {
+                                if (i == 0)
+                                {
+                                    using (LinearGradientBrush offBg = new LinearGradientBrush(
+                                        seg,
+                                        light ? Color.FromArgb(245, 255, 255, 255) : Color.FromArgb(72, 255, 255, 255),
+                                        light ? Color.FromArgb(235, 248, 250, 252) : Color.FromArgb(36, 255, 255, 255),
+                                        90f))
+                                    {
+                                        g.FillPath(offBg, segPath);
+                                    }
+                                    DrawDiagonalGlassBorder(g, segPath, seg, 150, 42, 90);
+                                }
+                                else
+                                {
+                                    using (LinearGradientBrush enhBg = new LinearGradientBrush(
+                                        seg,
+                                        Color.FromArgb(225, 52, 217, 96),
+                                        Color.FromArgb(205, 16, 185, 129),
+                                        90f))
+                                    {
+                                        g.FillPath(enhBg, segPath);
+                                    }
+                                    DrawDiagonalGlassBorder(g, segPath, seg, 195, 65, 125);
+                                }
+                            }
+                        }
+                        else if (hovered)
+                        {
+                            using (GraphicsPath segPath = CreateRoundedRect(seg, 9.5f))
+                            using (Brush hoverBg = new SolidBrush(light ? Color.FromArgb(22, 15, 23, 42) : Color.FromArgb(30, 255, 255, 255)))
+                            {
+                                g.FillPath(hoverBg, segPath);
+                            }
+                        }
+
+                        Color textCol = active
+                            ? (i == 0 && light ? Color.FromArgb(15, 23, 42) : Color.White)
+                            : (hovered ? (light ? Color.FromArgb(15, 23, 42) : Color.FromArgb(248, 250, 252))
+                                       : (light ? Color.FromArgb(71, 85, 105) : Color.FromArgb(190, 200, 216)));
+                        using (Brush tb = new SolidBrush(textCol))
+                        {
+                            g.DrawString(EnhLabels[i], enhFont, tb, seg, sf);
+                        }
+                    }
+                }
+
+                using (Pen div = new Pen(light ? Color.FromArgb(26, 15, 23, 42) : Color.FromArgb(32, 255, 255, 255), 1f))
+                {
+                    g.DrawLine(div, 14, this.Height - 1, this.Width - 14, this.Height - 1);
+                }
+            }
+        }
+
         private sealed class GlassFooterPanel : Panel
         {
             public string StatusText = "Arrastra cualquier miniatura a tu editor favorito";
+            public float Progress;
+            public bool IsBusy;
 
             public GlassFooterPanel()
             {
@@ -717,22 +1773,39 @@ namespace DragImageHelper
             protected override void OnPaint(PaintEventArgs e)
             {
                 Graphics g = e.Graphics;
+                g.SmoothingMode = SmoothingMode.AntiAlias;
                 g.TextRenderingHint = TextRenderingHint.AntiAliasGridFit;
+                bool light = IsLightTheme;
 
-                using (Pen div = new Pen(Color.FromArgb(32, 255, 255, 255), 1f))
+                using (Pen div = new Pen(light ? Color.FromArgb(26, 15, 23, 42) : Color.FromArgb(32, 255, 255, 255), 1f))
                 {
                     g.DrawLine(div, 14, 0, this.Width - 14, 0);
                 }
 
+                if (IsBusy && Progress > 0.01f)
+                {
+                    float totalW = Math.Max(10f, this.Width - 28f);
+                    float fillW = Math.Max(6f, totalW * Math.Min(1f, Progress));
+                    RectangleF barRect = new RectangleF(14f, 0f, fillW, 2.2f);
+                    using (LinearGradientBrush progBrush = new LinearGradientBrush(
+                        barRect,
+                        Color.FromArgb(235, 10, 132, 255),
+                        Color.FromArgb(245, 90, 200, 250),
+                        0f))
+                    {
+                        g.FillRectangle(progBrush, barRect);
+                    }
+                }
+
                 using (Font f = new Font("Segoe UI", 8f, FontStyle.Regular))
-                using (Brush b = new SolidBrush(Color.FromArgb(215, 212, 224, 238)))
+                using (Brush b = new SolidBrush(light ? Color.FromArgb(71, 85, 105) : Color.FromArgb(215, 212, 224, 238)))
                 using (StringFormat sf = new StringFormat())
                 {
                     sf.Alignment = StringAlignment.Center;
                     sf.LineAlignment = StringAlignment.Center;
                     sf.Trimming = StringTrimming.EllipsisCharacter;
                     sf.FormatFlags = StringFormatFlags.NoWrap;
-                    g.DrawString(StatusText, f, b, new RectangleF(10f, 1f, this.Width - 20f, this.Height - 2f), sf);
+                    g.DrawString(StatusText, f, b, new RectangleF(10f, 2f, this.Width - 20f, this.Height - 3f), sf);
                 }
             }
         }
@@ -759,19 +1832,25 @@ namespace DragImageHelper
                 Graphics g = e.Graphics;
                 g.SmoothingMode = SmoothingMode.AntiAlias;
                 g.TextRenderingHint = TextRenderingHint.AntiAliasGridFit;
+                bool light = IsLightTheme;
 
                 RectangleF rect = new RectangleF(4f, 4f, this.Width - 9f, this.Height - 9f);
                 using (GraphicsPath path = CreateRoundedRect(rect, 16f))
                 {
-                    Color fillTop = DragHover ? Color.FromArgb(60, 10, 132, 255) : Color.FromArgb(22, 255, 255, 255);
-                    Color fillBot = DragHover ? Color.FromArgb(28, 10, 132, 255) : Color.FromArgb(10, 255, 255, 255);
+                    Color fillTop = DragHover
+                        ? Color.FromArgb(light ? 36 : 60, 10, 132, 255)
+                        : (light ? Color.FromArgb(245, 255, 255, 255) : Color.FromArgb(22, 255, 255, 255));
+                    Color fillBot = DragHover
+                        ? Color.FromArgb(light ? 18 : 28, 10, 132, 255)
+                        : (light ? Color.FromArgb(220, 241, 245, 249) : Color.FromArgb(10, 255, 255, 255));
                     using (LinearGradientBrush fill = new LinearGradientBrush(rect, fillTop, fillBot, 90f))
                     {
                         g.FillPath(fill, path);
                     }
 
                     using (Pen dashPen = new Pen(
-                        DragHover ? Color.FromArgb(200, 120, 195, 255) : Color.FromArgb(85, 255, 255, 255),
+                        DragHover ? Color.FromArgb(200, 10, 132, 255)
+                                  : (light ? Color.FromArgb(75, 15, 23, 42) : Color.FromArgb(85, 255, 255, 255)),
                         1.25f))
                     {
                         dashPen.DashStyle = DashStyle.Dash;
@@ -786,8 +1865,8 @@ namespace DragImageHelper
                 {
                     using (LinearGradientBrush bFill = new LinearGradientBrush(
                         badge,
-                        Color.FromArgb(56, 255, 255, 255),
-                        Color.FromArgb(20, 255, 255, 255),
+                        light ? Color.FromArgb(22, 15, 23, 42) : Color.FromArgb(56, 255, 255, 255),
+                        light ? Color.FromArgb(10, 15, 23, 42) : Color.FromArgb(20, 255, 255, 255),
                         135f))
                     {
                         g.FillPath(bFill, badgePath);
@@ -795,7 +1874,7 @@ namespace DragImageHelper
                     DrawDiagonalGlassBorder(g, badgePath, badge, 175, 45, 95);
                 }
 
-                using (Pen iconPen = new Pen(Color.FromArgb(245, 248, 252), 1.75f))
+                using (Pen iconPen = new Pen(light ? Color.FromArgb(30, 41, 59) : Color.FromArgb(245, 248, 252), 1.75f))
                 {
                     iconPen.StartCap = LineCap.Round;
                     iconPen.EndCap = LineCap.Round;
@@ -819,8 +1898,8 @@ namespace DragImageHelper
 
                 using (Font titleFont = new Font("Segoe UI", 9.5f, FontStyle.Bold))
                 using (Font subFont = new Font("Segoe UI", 8.25f, FontStyle.Regular))
-                using (Brush titleBrush = new SolidBrush(Color.FromArgb(248, 250, 252)))
-                using (Brush subBrush = new SolidBrush(Color.FromArgb(215, 200, 212, 228)))
+                using (Brush titleBrush = new SolidBrush(light ? Color.FromArgb(15, 23, 42) : Color.FromArgb(248, 250, 252)))
+                using (Brush subBrush = new SolidBrush(light ? Color.FromArgb(71, 85, 105) : Color.FromArgb(215, 200, 212, 228)))
                 using (StringFormat sf = new StringFormat())
                 {
                     sf.Alignment = StringAlignment.Center;
@@ -834,6 +1913,15 @@ namespace DragImageHelper
         {
             private bool _hovered;
             public string FileName = string.Empty;
+            public Image Thumbnail;
+            public bool IsProcessing;
+            public bool IsQueued;
+            public float Progress;
+            public float ShimmerPhase;
+            public string StageLabel = string.Empty;
+            public string ModeBadge = string.Empty;
+            public bool ShowCheckerboard;
+            public float DoneFlash;
 
             public GlassCard()
             {
@@ -864,12 +1952,17 @@ namespace DragImageHelper
                 Graphics g = e.Graphics;
                 g.SmoothingMode = SmoothingMode.AntiAlias;
                 g.TextRenderingHint = TextRenderingHint.AntiAliasGridFit;
+                bool light = IsLightTheme;
 
                 RectangleF rect = new RectangleF(0.5f, 0.5f, this.Width - 1.5f, this.Height - 1.5f);
                 using (GraphicsPath cardPath = CreateRoundedRect(rect, 14f))
                 {
-                    Color topFill = _hovered ? Color.FromArgb(52, 255, 255, 255) : Color.FromArgb(30, 255, 255, 255);
-                    Color botFill = _hovered ? Color.FromArgb(26, 255, 255, 255) : Color.FromArgb(14, 255, 255, 255);
+                    Color topFill = light
+                        ? (_hovered ? Color.FromArgb(255, 255, 255, 255) : Color.FromArgb(245, 250, 252, 255))
+                        : (_hovered ? Color.FromArgb(52, 255, 255, 255) : Color.FromArgb(30, 255, 255, 255));
+                    Color botFill = light
+                        ? (_hovered ? Color.FromArgb(245, 241, 245, 249) : Color.FromArgb(230, 238, 242, 247))
+                        : (_hovered ? Color.FromArgb(26, 255, 255, 255) : Color.FromArgb(14, 255, 255, 255));
                     using (LinearGradientBrush bg = new LinearGradientBrush(rect, topFill, botFill, 90f))
                     {
                         g.FillPath(bg, cardPath);
@@ -882,25 +1975,182 @@ namespace DragImageHelper
                         _hovered ? 48 : 26,
                         _hovered ? 105 : 64
                     );
+
+                    if (DoneFlash > 0.01f)
+                    {
+                        int flashAlpha = Math.Max(0, Math.Min(220, (int)(DoneFlash * 220f)));
+                        using (Pen flashPen = new Pen(Color.FromArgb(flashAlpha, 48, 209, 88), 1.6f))
+                        {
+                            g.DrawPath(flashPen, cardPath);
+                        }
+                    }
                 }
 
-                // Inner dark glass well for thumbnail
+                // Inner thumbnail well
                 RectangleF wellRect = new RectangleF(6f, 6f, this.Width - 13f, 76f);
                 using (GraphicsPath wellPath = CreateRoundedRect(wellRect, 10f))
                 {
-                    using (Brush wellBrush = new SolidBrush(Color.FromArgb(200, 10, 12, 18)))
+                    Region prevClip = g.Clip;
+                    g.SetClip(wellPath);
+
+                    if (ShowCheckerboard && !IsProcessing && !IsQueued)
                     {
-                        g.FillPath(wellBrush, wellPath);
+                        using (Brush darkTile = new SolidBrush(light ? Color.FromArgb(235, 218, 224, 234) : Color.FromArgb(225, 24, 28, 38)))
+                        using (Brush lightTile = new SolidBrush(light ? Color.FromArgb(245, 242, 245, 250) : Color.FromArgb(225, 38, 45, 60)))
+                        {
+                            int cell = 8;
+                            int cols = (int)Math.Ceiling(wellRect.Width / cell);
+                            int rows = (int)Math.Ceiling(wellRect.Height / cell);
+                            for (int r = 0; r < rows; r++)
+                            {
+                                for (int c = 0; c < cols; c++)
+                                {
+                                    Brush tileBrush = ((r + c) % 2 == 0) ? darkTile : lightTile;
+                                    g.FillRectangle(
+                                        tileBrush,
+                                        wellRect.X + (c * cell),
+                                        wellRect.Y + (r * cell),
+                                        cell,
+                                        cell
+                                    );
+                                }
+                            }
+                        }
                     }
-                    using (Pen wellBorder = new Pen(Color.FromArgb(38, 255, 255, 255), 1f))
+                    else
+                    {
+                        using (Brush wellBrush = new SolidBrush(light ? Color.FromArgb(245, 229, 234, 242) : Color.FromArgb(200, 10, 12, 18)))
+                        {
+                            g.FillPath(wellBrush, wellPath);
+                        }
+                    }
+
+                    if (Thumbnail != null)
+                    {
+                        RectangleF thumbBounds = new RectangleF(9f, 9f, this.Width - 19f, 70f);
+                        float imgW = Math.Max(1f, Thumbnail.Width);
+                        float imgH = Math.Max(1f, Thumbnail.Height);
+                        float scale = Math.Min(thumbBounds.Width / imgW, thumbBounds.Height / imgH);
+                        float drawW = imgW * scale;
+                        float drawH = imgH * scale;
+                        float drawX = thumbBounds.X + (thumbBounds.Width - drawW) / 2f;
+                        float drawY = thumbBounds.Y + (thumbBounds.Height - drawH) / 2f;
+
+                        InterpolationMode prevInterp = g.InterpolationMode;
+                        g.InterpolationMode = InterpolationMode.HighQualityBicubic;
+                        g.DrawImage(Thumbnail, new RectangleF(drawX, drawY, drawW, drawH));
+                        g.InterpolationMode = prevInterp;
+                    }
+
+                    if (IsProcessing || IsQueued)
+                    {
+                        using (Brush veil = new SolidBrush(Color.FromArgb(165, 9, 10, 15)))
+                        {
+                            g.FillRectangle(veil, wellRect);
+                        }
+
+                        string label = string.IsNullOrEmpty(StageLabel) ? "Procesando..." : StageLabel;
+                        using (Font statusFont = new Font("Segoe UI", 7.75f, FontStyle.Bold))
+                        using (Brush statusBrush = new SolidBrush(Color.FromArgb(248, 250, 252)))
+                        using (StringFormat sf = new StringFormat())
+                        {
+                            sf.Alignment = StringAlignment.Center;
+                            sf.LineAlignment = StringAlignment.Center;
+                            sf.Trimming = StringTrimming.EllipsisCharacter;
+                            sf.FormatFlags = StringFormatFlags.NoWrap;
+                            g.DrawString(label, statusFont, statusBrush, new RectangleF(wellRect.X + 4f, wellRect.Y + 14f, wellRect.Width - 8f, 28f), sf);
+                        }
+
+                        RectangleF trackRect = new RectangleF(13f, wellRect.Bottom - 15f, wellRect.Width - 14f, 6f);
+                        using (GraphicsPath trackPath = CreateRoundedRect(trackRect, 3f))
+                        {
+                            using (Brush trackBg = new SolidBrush(Color.FromArgb(44, 255, 255, 255)))
+                            {
+                                g.FillPath(trackBg, trackPath);
+                            }
+
+                            float frac = IsQueued ? 0.16f : Math.Max(0.08f, Math.Min(1f, Progress));
+                            float fillW = Math.Max(6f, trackRect.Width * frac);
+                            RectangleF fillRect = new RectangleF(trackRect.X, trackRect.Y, fillW, trackRect.Height);
+                            using (GraphicsPath fillPath = CreateRoundedRect(fillRect, 3f))
+                            using (LinearGradientBrush fillBrush = new LinearGradientBrush(
+                                fillRect,
+                                Color.FromArgb(245, 10, 132, 255),
+                                Color.FromArgb(245, 90, 200, 250),
+                                0f))
+                            {
+                                g.FillPath(fillBrush, fillPath);
+
+                                Region trackClip = g.Clip;
+                                g.SetClip(IsQueued ? trackPath : fillPath);
+                                float bandW = 20f;
+                                float bandX = trackRect.X - bandW + ((trackRect.Width + bandW * 2f) * ShimmerPhase);
+                                RectangleF bandRect = new RectangleF(bandX, trackRect.Y, bandW, trackRect.Height);
+                                using (LinearGradientBrush shimmer = new LinearGradientBrush(
+                                    bandRect,
+                                    Color.FromArgb(0, 255, 255, 255),
+                                    Color.FromArgb(145, 255, 255, 255),
+                                    0f))
+                                {
+                                    ColorBlend cb = new ColorBlend(3);
+                                    cb.Positions = new float[] { 0f, 0.5f, 1f };
+                                    cb.Colors = new Color[]
+                                    {
+                                        Color.FromArgb(0, 255, 255, 255),
+                                        Color.FromArgb(150, 255, 255, 255),
+                                        Color.FromArgb(0, 255, 255, 255)
+                                    };
+                                    shimmer.InterpolationColors = cb;
+                                    g.FillRectangle(shimmer, bandRect);
+                                }
+                                g.Clip = trackClip;
+                            }
+
+                            using (Pen trackBorder = new Pen(Color.FromArgb(62, 255, 255, 255), 0.75f))
+                            {
+                                g.DrawPath(trackBorder, trackPath);
+                            }
+                        }
+                    }
+                    else if (!string.IsNullOrEmpty(ModeBadge))
+                    {
+                        using (Font badgeFont = new Font("Segoe UI", 6.5f, FontStyle.Bold))
+                        using (Brush badgeText = new SolidBrush(Color.FromArgb(248, 250, 252)))
+                        using (StringFormat bsf = new StringFormat())
+                        {
+                            bsf.Alignment = StringAlignment.Center;
+                            bsf.LineAlignment = StringAlignment.Center;
+                            bsf.FormatFlags = StringFormatFlags.NoWrap;
+                            float measuredW = g.MeasureString(ModeBadge, badgeFont).Width + 9f;
+                            float maxW = wellRect.Width - 28f;
+                            float badgeW = Math.Max(26f, Math.Min(maxW, measuredW));
+                            RectangleF badgeRect = new RectangleF(9f, 9f, badgeW, 14f);
+                            using (GraphicsPath badgePath = CreateRoundedRect(badgeRect, 7f))
+                            {
+                                using (Brush badgeBg = new SolidBrush(Color.FromArgb(205, 15, 23, 42)))
+                                {
+                                    g.FillPath(badgeBg, badgePath);
+                                }
+                                using (Pen badgeBorder = new Pen(Color.FromArgb(110, 255, 255, 255), 0.8f))
+                                {
+                                    g.DrawPath(badgeBorder, badgePath);
+                                }
+                            }
+                            g.DrawString(ModeBadge, badgeFont, badgeText, badgeRect, bsf);
+                        }
+                    }
+
+                    g.Clip = prevClip;
+
+                    using (Pen wellBorder = new Pen(light ? Color.FromArgb(30, 15, 23, 42) : Color.FromArgb(38, 255, 255, 255), 1f))
                     {
                         g.DrawPath(wellBorder, wellPath);
                     }
                 }
 
-                // GDI+ rendered filename (never alpha-punched over DWM acrylic)
+                // GDI+ rendered filename
                 using (Font nameFont = new Font("Segoe UI", 7.75f, FontStyle.Regular))
-                using (Brush nameBrush = new SolidBrush(Color.FromArgb(240, 244, 250)))
+                using (Brush nameBrush = new SolidBrush(light ? Color.FromArgb(15, 23, 42) : Color.FromArgb(240, 244, 250)))
                 using (StringFormat sf = new StringFormat())
                 {
                     sf.Alignment = StringAlignment.Center;
@@ -912,12 +2162,45 @@ namespace DragImageHelper
             }
         }
 
+        private sealed class ThemeMenuColorTable : ProfessionalColorTable
+        {
+            private Color BaseBg
+            {
+                get { return IsLightTheme ? Color.FromArgb(248, 250, 252) : Color.FromArgb(22, 25, 34); }
+            }
+
+            public override Color ToolStripDropDownBackground { get { return BaseBg; } }
+            public override Color ImageMarginGradientBegin { get { return BaseBg; } }
+            public override Color ImageMarginGradientMiddle { get { return BaseBg; } }
+            public override Color ImageMarginGradientEnd { get { return BaseBg; } }
+            public override Color MenuBorder { get { return IsLightTheme ? Color.FromArgb(45, 15, 23, 42) : Color.FromArgb(65, 255, 255, 255); } }
+            public override Color MenuItemBorder { get { return Color.FromArgb(90, 10, 132, 255); } }
+            public override Color MenuItemSelected { get { return IsLightTheme ? Color.FromArgb(36, 10, 132, 255) : Color.FromArgb(55, 10, 132, 255); } }
+            public override Color SeparatorDark { get { return IsLightTheme ? Color.FromArgb(28, 15, 23, 42) : Color.FromArgb(45, 255, 255, 255); } }
+            public override Color SeparatorLight { get { return BaseBg; } }
+        }
+
+        private sealed class DoubleBufferedFlowPanel : FlowLayoutPanel
+        {
+            public DoubleBufferedFlowPanel()
+            {
+                this.DoubleBuffered = true;
+                this.ResizeRedraw = true;
+            }
+        }
+
         // --- Always-On-Top Live-Acrylic Liquid Glass Floating Shelf ---
 
         private sealed class ShelfItem
         {
+            public string OriginalFilePath;
             public string FilePath;
+            public readonly Dictionary<string, string> CachedOutputs = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+            public string ActiveMode = "original";
+            public string ActiveEnhance = "off";
             public GlassCard CardPanel;
+            public BgJob ActiveJob;
+            public bool Disposed;
         }
 
         private sealed class ShelfForm : Form
@@ -931,15 +2214,24 @@ namespace DragImageHelper
 
             private readonly List<ShelfItem> _items = new List<ShelfItem>();
             private readonly GlassHeaderPanel _header;
+            private readonly GlassModeBar _modeBar;
             private readonly GlassPillButton _dragAllBtn;
             private readonly GlassPillButton _clearBtn;
             private readonly GlassPillButton _closeBtn;
             private readonly FlowLayoutPanel _flow;
             private readonly EmptyDropZone _emptyZone;
             private readonly GlassFooterPanel _footer;
+            private readonly System.Windows.Forms.Timer _animTimer;
 
             private bool _dragAllDown;
             private Point _dragAllStart;
+            private bool _hotKeyRegistered;
+            private int _lastToggleTick;
+
+            public bool HotKeyRegistered
+            {
+                get { return _hotKeyRegistered; }
+            }
 
             public ShelfForm()
             {
@@ -948,13 +2240,32 @@ namespace DragImageHelper
                 this.ShowInTaskbar = false;
                 this.TopMost = true;
                 this.StartPosition = FormStartPosition.Manual;
-                this.Size = new Size(356, 286);
+                this.Size = new Size(356, 358);
                 this.DoubleBuffered = true;
-                this.BackColor = Color.Black;
+                this.BackColor = GetThemeSurfaceColor();
                 this.Padding = new Padding(1);
                 this.AllowDrop = true;
 
                 _header = new GlassHeaderPanel();
+                _modeBar = new GlassModeBar();
+                _modeBar.SelectedMode = CurrentBgMode;
+                _modeBar.SelectedEnhance = CurrentEnhanceMode;
+                _modeBar.ModeSelected += delegate(string mode)
+                {
+                    CurrentBgMode = NormalizeBgMode(mode);
+                    _modeBar.SelectedMode = CurrentBgMode;
+                    _modeBar.Invalidate();
+                    NotifyChromeBgModeChanged(CurrentBgMode);
+                    UpdateModeHint();
+                };
+                _modeBar.EnhanceSelected += delegate(string enh)
+                {
+                    CurrentEnhanceMode = NormalizeEnhanceMode(enh);
+                    _modeBar.SelectedEnhance = CurrentEnhanceMode;
+                    _modeBar.Invalidate();
+                    NotifyChromeEnhanceModeChanged(CurrentEnhanceMode);
+                    UpdateModeHint();
+                };
 
                 _dragAllBtn = new GlassPillButton();
                 _dragAllBtn.Text = "Todos";
@@ -1016,9 +2327,9 @@ namespace DragImageHelper
 
                 _footer = new GlassFooterPanel();
 
-                _flow = new FlowLayoutPanel();
+                _flow = new DoubleBufferedFlowPanel();
                 _flow.Dock = DockStyle.Fill;
-                _flow.BackColor = Color.Transparent;
+                _flow.BackColor = GetThemeSurfaceColor();
                 _flow.AutoScroll = true;
                 _flow.Padding = new Padding(10, 4, 10, 6);
                 _flow.AllowDrop = true;
@@ -1029,7 +2340,12 @@ namespace DragImageHelper
 
                 this.Controls.Add(_flow);
                 this.Controls.Add(_footer);
+                this.Controls.Add(_modeBar);
                 this.Controls.Add(_header);
+
+                _animTimer = new System.Windows.Forms.Timer();
+                _animTimer.Interval = 50;
+                _animTimer.Tick += OnAnimationTick;
 
                 WireDropTarget(this);
                 WireDropTarget(_flow);
@@ -1047,6 +2363,172 @@ namespace DragImageHelper
                 UpdateChrome();
             }
 
+            public void SetBgModeFromHost(string mode)
+            {
+                string norm = NormalizeBgMode(mode);
+                _modeBar.SelectedMode = norm;
+                _modeBar.Invalidate();
+                UpdateModeHint();
+            }
+
+            public void SetEnhanceModeFromHost(string mode)
+            {
+                string norm = NormalizeEnhanceMode(mode);
+                _modeBar.SelectedEnhance = norm;
+                _modeBar.Invalidate();
+                UpdateModeHint();
+            }
+
+            private void UpdateModeHint()
+            {
+                if (HasActiveJobs())
+                {
+                    return;
+                }
+                bool needAi = (CurrentBgMode != "original") || (CurrentEnhanceMode != "off");
+                if (needAi && !IsBgAvailable())
+                {
+                    SetStatusText("Python/ONNX no detectado; usando Original");
+                    return;
+                }
+
+                string enhText = CurrentEnhanceMode != "off" ? CurrentEnhanceMode.ToUpperInvariant() : string.Empty;
+                if (CurrentBgMode == "white")
+                {
+                    SetStatusText(string.IsNullOrEmpty(enhText)
+                        ? "Modo: Fondo blanco automatico (rembg)"
+                        : string.Format("Modo: Blanco + Mejorar {0} (IA)", enhText));
+                }
+                else if (CurrentBgMode == "transparent")
+                {
+                    SetStatusText(string.IsNullOrEmpty(enhText)
+                        ? "Modo: Sin fondo PNG transparente (rembg)"
+                        : string.Format("Modo: Sin fondo + Mejorar {0} (IA)", enhText));
+                }
+                else if (!string.IsNullOrEmpty(enhText))
+                {
+                    SetStatusText(string.Format("Modo: Mejorar calidad {0} (IA)", enhText));
+                }
+                else
+                {
+                    SetStatusText("Arrastra cualquier miniatura a tu editor favorito");
+                }
+            }
+
+            private bool HasActiveJobs()
+            {
+                for (int i = 0; i < _items.Count; i++)
+                {
+                    if (_items[i].CardPanel.IsProcessing || _items[i].CardPanel.IsQueued)
+                    {
+                        return true;
+                    }
+                }
+                return false;
+            }
+
+            private void EnsureAnimTimerRunning()
+            {
+                if (!_animTimer.Enabled)
+                {
+                    _animTimer.Start();
+                }
+            }
+
+            private void OnAnimationTick(object sender, EventArgs e)
+            {
+                bool anyBusy = false;
+                bool anyFlashing = false;
+                int pendingCount = 0;
+                float activeProg = 0f;
+                string activeLabel = string.Empty;
+
+                for (int i = 0; i < _items.Count; i++)
+                {
+                    ShelfItem item = _items[i];
+                    GlassCard card = item.CardPanel;
+                    if (card.IsQueued || card.IsProcessing)
+                    {
+                        anyBusy = true;
+                        pendingCount++;
+                    }
+
+                    if (card.IsQueued)
+                    {
+                        card.ShimmerPhase = (card.ShimmerPhase + 0.045f) % 1f;
+                        card.Invalidate();
+                    }
+                    else if (card.IsProcessing)
+                    {
+                        card.ShimmerPhase = (card.ShimmerPhase + 0.055f) % 1f;
+                        double enhExtra = item.ActiveJob != null && item.ActiveJob.EnhanceMode != "off" ? 3.0 : 0.0;
+                        double est = Math.Max(2.0, BgWorker.EstimatedSeconds + enhExtra + (BgWorker.IsModelReady ? 0.0 : 2.0));
+                        double elapsed = item.ActiveJob != null
+                            ? (DateTime.UtcNow - item.ActiveJob.StartedUtc).TotalSeconds
+                            : 0.0;
+                        float target = (float)Math.Min(0.94, Math.Max(0.10, elapsed / est));
+                        float nextProg = card.Progress + ((target - card.Progress) * 0.12f);
+                        card.Progress = Math.Min(0.94f, Math.Max(card.Progress, nextProg));
+                        if (card.Progress >= 0.22f &&
+                            card.StageLabel != "Cargando IA..." &&
+                            card.StageLabel != "Descargando..." &&
+                            !card.StageLabel.StartsWith("HD"))
+                        {
+                            card.StageLabel = string.Format("{0}%", (int)Math.Round(card.Progress * 100f));
+                        }
+                        activeProg = card.Progress;
+                        activeLabel = card.StageLabel;
+                        card.Invalidate();
+                    }
+                    else if (card.DoneFlash > 0f)
+                    {
+                        anyFlashing = true;
+                        card.DoneFlash = Math.Max(0f, card.DoneFlash - 0.07f);
+                        card.Invalidate();
+                    }
+                }
+
+                if (anyBusy)
+                {
+                    _footer.IsBusy = true;
+                    _footer.Progress = activeProg > 0f ? activeProg : 0.08f;
+                    if (activeLabel == "Descargando...")
+                    {
+                        _footer.StatusText = "Descargando modelo IA (solo una vez)...";
+                    }
+                    else if (activeLabel == "Cargando IA...")
+                    {
+                        _footer.StatusText = "Cargando modelo IA (solo la primera vez)...";
+                    }
+                    else if (pendingCount > 1)
+                    {
+                        _footer.StatusText = string.Format("Procesando con IA... ({0} en cola)", pendingCount);
+                    }
+                    else if (activeLabel.StartsWith("HD"))
+                    {
+                        _footer.StatusText = string.Format("Mejorando calidad... {0}%", (int)Math.Round(_footer.Progress * 100f));
+                    }
+                    else
+                    {
+                        _footer.StatusText = string.Format("Procesando con IA... {0}%", (int)Math.Round(_footer.Progress * 100f));
+                    }
+                    _footer.Invalidate();
+                }
+                else
+                {
+                    if (_footer.IsBusy)
+                    {
+                        _footer.IsBusy = false;
+                        _footer.Progress = 0f;
+                        _footer.Invalidate();
+                    }
+                    if (!anyFlashing)
+                    {
+                        _animTimer.Stop();
+                    }
+                }
+            }
+
             protected override CreateParams CreateParams
             {
                 get
@@ -1060,9 +2542,70 @@ namespace DragImageHelper
             protected override void OnHandleCreated(EventArgs e)
             {
                 base.OnHandleCreated(e);
+                ApplyThemeWindowAttributes();
+                SystemEvents.UserPreferenceChanged += OnUserPreferenceChanged;
+                _hotKeyRegistered = RegisterHotKey(
+                    this.Handle,
+                    HOTKEY_TOGGLE_SHELF,
+                    CurrentHotKeyMods | MOD_NOREPEAT,
+                    CurrentHotKeyVk);
+            }
+
+            protected override void OnHandleDestroyed(EventArgs e)
+            {
+                SystemEvents.UserPreferenceChanged -= OnUserPreferenceChanged;
+                if (_hotKeyRegistered)
+                {
+                    UnregisterHotKey(this.Handle, HOTKEY_TOGGLE_SHELF);
+                    _hotKeyRegistered = false;
+                }
+                base.OnHandleDestroyed(e);
+            }
+
+            private void OnUserPreferenceChanged(object sender, UserPreferenceChangedEventArgs e)
+            {
+                if (CurrentThemeMode == "auto" && !this.IsDisposed && this.IsHandleCreated)
+                {
+                    try
+                    {
+                        this.BeginInvoke(new MethodInvoker(ApplyTheme));
+                    }
+                    catch (Exception)
+                    {
+                        // Ignore during shutdown
+                    }
+                }
+            }
+
+            public bool SetHotKey(uint mods, uint vk, string label)
+            {
+                if (_hotKeyRegistered && this.IsHandleCreated)
+                {
+                    UnregisterHotKey(this.Handle, HOTKEY_TOGGLE_SHELF);
+                    _hotKeyRegistered = false;
+                }
+                CurrentHotKeyMods = mods;
+                CurrentHotKeyVk = vk;
+                if (!string.IsNullOrEmpty(label))
+                {
+                    CurrentShortcut = label;
+                }
+                if (this.IsHandleCreated)
+                {
+                    _hotKeyRegistered = RegisterHotKey(
+                        this.Handle,
+                        HOTKEY_TOGGLE_SHELF,
+                        CurrentHotKeyMods | MOD_NOREPEAT,
+                        CurrentHotKeyVk);
+                }
+                return _hotKeyRegistered;
+            }
+
+            private void ApplyThemeWindowAttributes()
+            {
                 try
                 {
-                    int dark = 1;
+                    int dark = IsLightTheme ? 0 : 1;
                     DwmSetWindowAttribute(this.Handle, DWMWA_USE_IMMERSIVE_DARK_MODE, ref dark, sizeof(int));
                     int round = DWMWCP_ROUND;
                     DwmSetWindowAttribute(this.Handle, DWMWA_WINDOW_CORNER_PREFERENCE, ref round, sizeof(int));
@@ -1071,52 +2614,62 @@ namespace DragImageHelper
                 {
                     // Ignore on older Windows versions
                 }
-
-                EnableLiveAcrylicBlur();
             }
 
-            private void EnableLiveAcrylicBlur()
+            public void ApplyTheme()
             {
-                try
+                Color surface = GetThemeSurfaceColor();
+                this.BackColor = surface;
+                if (_flow != null)
                 {
-                    AccentPolicy accent = new AccentPolicy();
-                    accent.AccentState = ACCENT_ENABLE_ACRYLICBLURBEHIND;
-                    accent.AccentFlags = 2;
-                    // 0xAABBGGRR -> ~52% translucent cool obsidian glass tint
-                    accent.GradientColor = 0x85201A16;
+                    _flow.BackColor = surface;
+                }
+                ApplyThemeWindowAttributes();
+                bool light = IsLightTheme;
+                Color menuBg = light ? Color.FromArgb(248, 250, 252) : Color.FromArgb(22, 25, 34);
+                Color menuFg = light ? Color.FromArgb(15, 23, 42) : Color.FromArgb(248, 250, 252);
+                for (int i = 0; i < _items.Count; i++)
+                {
+                    GlassCard card = _items[i].CardPanel;
+                    if (card != null && card.ContextMenuStrip != null)
+                    {
+                        card.ContextMenuStrip.BackColor = menuBg;
+                        card.ContextMenuStrip.ForeColor = menuFg;
+                    }
+                }
+                this.Invalidate(true);
+                this.Update();
+            }
 
-                    int accentStructSize = Marshal.SizeOf(accent);
-                    IntPtr accentPtr = Marshal.AllocHGlobal(accentStructSize);
-                    try
-                    {
-                        Marshal.StructureToPtr(accent, accentPtr, false);
-                        WindowCompositionAttributeData data = new WindowCompositionAttributeData();
-                        data.Attribute = WCA_ACCENT_POLICY;
-                        data.SizeOfData = accentStructSize;
-                        data.Data = accentPtr;
-                        SetWindowCompositionAttribute(this.Handle, ref data);
-                    }
-                    finally
-                    {
-                        Marshal.FreeHGlobal(accentPtr);
-                    }
-                }
-                catch (Exception)
+            protected override void OnVisibleChanged(EventArgs e)
+            {
+                base.OnVisibleChanged(e);
+                if (this.Visible)
                 {
-                    // Non-fatal fallback
+                    ApplyTheme();
                 }
+            }
+
+            protected override void WndProc(ref Message m)
+            {
+                if (m.Msg == WM_HOTKEY && m.WParam.ToInt32() == HOTKEY_TOGGLE_SHELF)
+                {
+                    ToggleShelf(null, null);
+                    return;
+                }
+                base.WndProc(ref m);
             }
 
             protected override void OnPaintBackground(PaintEventArgs e)
             {
-                // Clear with alpha=0 black so live Windows Acrylic blur shines cleanly through
-                e.Graphics.Clear(Color.Black);
+                Color surface = GetThemeSurfaceColor();
+                e.Graphics.Clear(surface);
 
-                // Subtle convex top dome reflection over the live blur
+                bool light = IsLightTheme;
                 Rectangle sheenRect = new Rectangle(0, 0, this.Width, 42);
                 using (LinearGradientBrush sheen = new LinearGradientBrush(
                     sheenRect,
-                    Color.FromArgb(34, 255, 255, 255),
+                    light ? Color.FromArgb(155, 255, 255, 255) : Color.FromArgb(26, 255, 255, 255),
                     Color.FromArgb(0, 255, 255, 255),
                     90f))
                 {
@@ -1129,6 +2682,7 @@ namespace DragImageHelper
                 base.OnPaint(e);
                 Graphics g = e.Graphics;
                 g.SmoothingMode = SmoothingMode.AntiAlias;
+                bool light = IsLightTheme;
 
                 RectangleF outer = new RectangleF(0.5f, 0.5f, this.Width - 1.5f, this.Height - 1.5f);
                 using (GraphicsPath borderPath = CreateRoundedRect(outer, 10f))
@@ -1136,11 +2690,11 @@ namespace DragImageHelper
                     DrawDiagonalGlassBorder(g, borderPath, outer, 160, 32, 90);
                 }
 
-                using (Pen topSpecular = new Pen(Color.FromArgb(115, 255, 255, 255), 1f))
+                using (Pen topSpecular = new Pen(light ? Color.FromArgb(200, 255, 255, 255) : Color.FromArgb(115, 255, 255, 255), 1f))
                 {
                     g.DrawLine(topSpecular, 10, 1, this.Width - 11, 1);
                 }
-                using (Pen headerDivider = new Pen(Color.FromArgb(32, 255, 255, 255), 1f))
+                using (Pen headerDivider = new Pen(light ? Color.FromArgb(26, 15, 23, 42) : Color.FromArgb(32, 255, 255, 255), 1f))
                 {
                     g.DrawLine(headerDivider, 14, 46, this.Width - 14, 46);
                 }
@@ -1188,6 +2742,25 @@ namespace DragImageHelper
                 }
             }
 
+            public bool ToggleShelf(int? x, int? y)
+            {
+                int now = Environment.TickCount;
+                if (_lastToggleTick != 0 && unchecked(now - _lastToggleTick) < 250)
+                {
+                    return this.Visible;
+                }
+                _lastToggleTick = now;
+
+                if (this.Visible)
+                {
+                    this.Hide();
+                    return false;
+                }
+
+                ShowShelfAt(x, y);
+                return this.Visible;
+            }
+
             public void ShowShelfAt(int? x, int? y)
             {
                 Rectangle area = Screen.PrimaryScreen.WorkingArea;
@@ -1224,10 +2797,16 @@ namespace DragImageHelper
                     this.Show();
                 }
                 this.TopMost = true;
+                SetWindowPos(this.Handle, HWND_TOPMOST, targetX, targetY, 0, 0, SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW);
                 this.BringToFront();
             }
 
             public void AddFile(string filePath)
+            {
+                AddFile(filePath, CurrentBgMode, CurrentEnhanceMode);
+            }
+
+            public void AddFile(string filePath, string requestedBg, string requestedEnhance)
             {
                 if (string.IsNullOrEmpty(filePath) || !File.Exists(filePath))
                 {
@@ -1236,7 +2815,8 @@ namespace DragImageHelper
 
                 for (int i = 0; i < _items.Count; i++)
                 {
-                    if (string.Equals(_items[i].FilePath, filePath, StringComparison.OrdinalIgnoreCase))
+                    if (string.Equals(_items[i].OriginalFilePath, filePath, StringComparison.OrdinalIgnoreCase) ||
+                        string.Equals(_items[i].FilePath, filePath, StringComparison.OrdinalIgnoreCase))
                     {
                         return;
                     }
@@ -1249,14 +2829,7 @@ namespace DragImageHelper
 
                 GlassCard card = new GlassCard();
                 card.FileName = Path.GetFileName(filePath);
-
-                PictureBox pic = new PictureBox();
-                pic.Location = new Point(9, 9);
-                pic.Size = new Size(82, 70);
-                pic.SizeMode = PictureBoxSizeMode.Zoom;
-                pic.BackColor = Color.Transparent;
-                pic.Image = LoadThumbnail(filePath);
-                pic.Cursor = Cursors.Hand;
+                card.Thumbnail = LoadThumbnail(filePath);
 
                 GlassPillButton removeBtn = new GlassPillButton();
                 removeBtn.Text = "×";
@@ -1267,7 +2840,10 @@ namespace DragImageHelper
                 removeBtn.Font = new Font("Segoe UI", 8.5f, FontStyle.Bold);
 
                 ShelfItem item = new ShelfItem();
+                item.OriginalFilePath = filePath;
                 item.FilePath = filePath;
+                item.ActiveMode = "original";
+                item.ActiveEnhance = "off";
                 item.CardPanel = card;
 
                 removeBtn.Click += delegate
@@ -1275,28 +2851,341 @@ namespace DragImageHelper
                     RemoveItem(item);
                 };
 
-                WireCardHoverAndDrag(card, card, item);
-                WireCardHoverAndDrag(pic, card, item);
+                card.ContextMenuStrip = BuildCardContextMenu(item);
+                WireCardHoverAndDrag(card, item);
 
                 card.Controls.Add(removeBtn);
-                card.Controls.Add(pic);
                 removeBtn.BringToFront();
 
                 _items.Add(item);
                 _flow.Controls.Add(card);
                 _flow.ScrollControlIntoView(card);
                 UpdateChrome();
+
+                string effectiveBg = NormalizeBgMode(requestedBg);
+                string effectiveEnhance = NormalizeEnhanceMode(requestedEnhance);
+                if (effectiveBg != "original" || effectiveEnhance != "off")
+                {
+                    if (IsBgAvailable())
+                    {
+                        StartProcessing(item, effectiveBg, effectiveEnhance);
+                    }
+                    else
+                    {
+                        SetStatusText("Python/ONNX no disponible; usando Original");
+                    }
+                }
             }
 
-            private static void WireCardHoverAndDrag(Control ctrl, GlassCard card, ShelfItem item)
+            private static string BuildModeBadge(string bg, string enh)
+            {
+                string b = string.Empty;
+                if (bg == "transparent") b = "PNG";
+                else if (bg == "white") b = "BLANCO";
+
+                if (!string.IsNullOrEmpty(enh) && enh != "off")
+                {
+                    string e = enh.ToUpperInvariant();
+                    return string.IsNullOrEmpty(b) ? ("HD " + e) : (b + " " + e);
+                }
+                return b;
+            }
+
+            private static string BuildOutputFileName(string originalPath, string bg, string enh)
+            {
+                string baseName = Path.GetFileNameWithoutExtension(originalPath);
+                if (string.IsNullOrEmpty(baseName))
+                {
+                    baseName = "imagen";
+                }
+                StringBuilder sb = new StringBuilder(baseName);
+                if (bg == "white")
+                {
+                    sb.Append("_blanco");
+                }
+                else if (bg == "transparent")
+                {
+                    sb.Append("_transparente");
+                }
+                if (!string.IsNullOrEmpty(enh) && enh != "off")
+                {
+                    sb.Append("_");
+                    sb.Append(enh);
+                }
+                sb.Append(".png");
+                return sb.ToString();
+            }
+
+            private ContextMenuStrip BuildCardContextMenu(ShelfItem item)
+            {
+                ContextMenuStrip menu = new ContextMenuStrip();
+                menu.Renderer = new ToolStripProfessionalRenderer(new ThemeMenuColorTable());
+                bool light = IsLightTheme;
+                menu.BackColor = light ? Color.FromArgb(248, 250, 252) : Color.FromArgb(22, 25, 34);
+                menu.ForeColor = light ? Color.FromArgb(15, 23, 42) : Color.FromArgb(248, 250, 252);
+                menu.Font = new Font("Segoe UI", 8.5f, FontStyle.Regular);
+
+                ToolStripMenuItem origItem = new ToolStripMenuItem("Original");
+                ToolStripMenuItem whiteItem = new ToolStripMenuItem("Fondo blanco");
+                ToolStripMenuItem transItem = new ToolStripMenuItem("Sin fondo (Transparente)");
+
+                ToolStripMenuItem enhOffItem = new ToolStripMenuItem("Mejorar: Off");
+                ToolStripMenuItem enh1xItem = new ToolStripMenuItem("Mejorar: 1x (Nitidez)");
+                ToolStripMenuItem enh2xItem = new ToolStripMenuItem("Mejorar: 2x (HD)");
+                ToolStripMenuItem enh4xItem = new ToolStripMenuItem("Mejorar: 4x (Ultra HD)");
+
+                ToolStripMenuItem removeItem = new ToolStripMenuItem("Quitar del estante");
+
+                origItem.Click += delegate { StartProcessing(item, "original", item.ActiveEnhance); };
+                whiteItem.Click += delegate { StartProcessing(item, "white", item.ActiveEnhance); };
+                transItem.Click += delegate { StartProcessing(item, "transparent", item.ActiveEnhance); };
+
+                enhOffItem.Click += delegate { StartProcessing(item, item.ActiveMode, "off"); };
+                enh1xItem.Click += delegate { StartProcessing(item, item.ActiveMode, "1x"); };
+                enh2xItem.Click += delegate { StartProcessing(item, item.ActiveMode, "2x"); };
+                enh4xItem.Click += delegate { StartProcessing(item, item.ActiveMode, "4x"); };
+
+                removeItem.Click += delegate { RemoveItem(item); };
+
+                menu.Opening += delegate
+                {
+                    bool avail = IsBgAvailable();
+                    origItem.Checked = (item.ActiveMode == "original");
+                    whiteItem.Checked = (item.ActiveMode == "white");
+                    transItem.Checked = (item.ActiveMode == "transparent");
+                    whiteItem.Enabled = avail || item.CachedOutputs.ContainsKey("white|" + item.ActiveEnhance);
+                    transItem.Enabled = avail || item.CachedOutputs.ContainsKey("transparent|" + item.ActiveEnhance);
+
+                    enhOffItem.Checked = (item.ActiveEnhance == "off");
+                    enh1xItem.Checked = (item.ActiveEnhance == "1x");
+                    enh2xItem.Checked = (item.ActiveEnhance == "2x");
+                    enh4xItem.Checked = (item.ActiveEnhance == "4x");
+                    enh1xItem.Enabled = avail || item.CachedOutputs.ContainsKey(item.ActiveMode + "|1x");
+                    enh2xItem.Enabled = avail || item.CachedOutputs.ContainsKey(item.ActiveMode + "|2x");
+                    enh4xItem.Enabled = avail || item.CachedOutputs.ContainsKey(item.ActiveMode + "|4x");
+                };
+
+                menu.Items.Add(origItem);
+                menu.Items.Add(whiteItem);
+                menu.Items.Add(transItem);
+                menu.Items.Add(new ToolStripSeparator());
+                menu.Items.Add(enhOffItem);
+                menu.Items.Add(enh1xItem);
+                menu.Items.Add(enh2xItem);
+                menu.Items.Add(enh4xItem);
+                menu.Items.Add(new ToolStripSeparator());
+                menu.Items.Add(removeItem);
+                return menu;
+            }
+
+            private void SwitchItemToFile(
+                ShelfItem item,
+                string filePath,
+                string mode,
+                string enhance,
+                string badge,
+                bool checkerboard,
+                bool flashDone)
+            {
+                if (item.Disposed || string.IsNullOrEmpty(filePath) || !File.Exists(filePath))
+                {
+                    return;
+                }
+                GlassCard card = item.CardPanel;
+                item.FilePath = filePath;
+                item.ActiveMode = mode;
+                item.ActiveEnhance = enhance;
+                card.IsQueued = false;
+                card.IsProcessing = false;
+                card.Progress = 0f;
+                card.StageLabel = string.Empty;
+                card.FileName = Path.GetFileName(filePath);
+                card.ModeBadge = badge;
+                card.ShowCheckerboard = checkerboard;
+                card.DoneFlash = flashDone ? 1.0f : 0f;
+
+                Image oldThumb = card.Thumbnail;
+                card.Thumbnail = LoadThumbnail(filePath);
+                if (oldThumb != null)
+                {
+                    oldThumb.Dispose();
+                }
+
+                card.Invalidate();
+                if (flashDone)
+                {
+                    EnsureAnimTimerRunning();
+                }
+            }
+
+            private void StartProcessing(ShelfItem item, string targetBg, string targetEnhance)
+            {
+                if (item == null || item.Disposed)
+                {
+                    return;
+                }
+
+                string bg = NormalizeBgMode(targetBg);
+                string enh = NormalizeEnhanceMode(targetEnhance);
+                if (item.ActiveJob != null)
+                {
+                    item.ActiveJob.Cancelled = true;
+                    item.ActiveJob = null;
+                }
+
+                if (bg == "original" && enh == "off")
+                {
+                    SwitchItemToFile(item, item.OriginalFilePath, "original", "off", string.Empty, false, false);
+                    UpdateModeHint();
+                    return;
+                }
+
+                string cacheKey = bg + "|" + enh;
+                string cachedPath;
+                if (item.CachedOutputs.TryGetValue(cacheKey, out cachedPath) &&
+                    !string.IsNullOrEmpty(cachedPath) &&
+                    File.Exists(cachedPath))
+                {
+                    SwitchItemToFile(item, cachedPath, bg, enh, BuildModeBadge(bg, enh), bg == "transparent", true);
+                    UpdateModeHint();
+                    return;
+                }
+
+                if (!IsBgAvailable())
+                {
+                    SetStatusText("Python/ONNX no disponible; usando Original");
+                    return;
+                }
+
+                string rootDir = Path.Combine(Path.GetTempPath(), "DragImage");
+                string outDir = Path.Combine(rootDir, "bg_" + Guid.NewGuid().ToString("N").Substring(0, 8));
+                Directory.CreateDirectory(outDir);
+                string outPath = Path.Combine(outDir, BuildOutputFileName(item.OriginalFilePath, bg, enh));
+
+                GlassCard card = item.CardPanel;
+                card.IsQueued = true;
+                card.IsProcessing = false;
+                card.Progress = 0.04f;
+                card.StageLabel = "En cola...";
+                card.Invalidate();
+
+                BgJob job = new BgJob();
+                job.Id = Guid.NewGuid().ToString("N");
+                job.InputPath = item.OriginalFilePath;
+                job.OutputPath = outPath;
+                job.Mode = bg;
+                job.EnhanceMode = enh;
+                job.StartedUtc = DateTime.UtcNow;
+
+                job.OnStart = delegate
+                {
+                    if (this.IsDisposed || !this.IsHandleCreated) return;
+                    try
+                    {
+                        this.BeginInvoke(new MethodInvoker(delegate
+                        {
+                            if (this.IsDisposed || item.Disposed || job.Cancelled) return;
+                            job.StartedUtc = DateTime.UtcNow;
+                            card.IsQueued = false;
+                            card.IsProcessing = true;
+                            card.Progress = Math.Max(card.Progress, 0.08f);
+                            card.StageLabel = enh != "off" ? ("HD " + enh.ToUpperInvariant()) : (BgWorker.IsModelReady ? "Procesando..." : "Cargando IA...");
+                            card.Invalidate();
+                            EnsureAnimTimerRunning();
+                        }));
+                    }
+                    catch (Exception) { }
+                };
+
+                job.OnProgress = delegate(string stage, int pct)
+                {
+                    if (this.IsDisposed || !this.IsHandleCreated) return;
+                    try
+                    {
+                        this.BeginInvoke(new MethodInvoker(delegate
+                        {
+                            if (this.IsDisposed || item.Disposed || job.Cancelled) return;
+                            float milestone = Math.Max(0f, Math.Min(0.92f, pct / 100f));
+                            card.Progress = Math.Max(card.Progress, milestone);
+                            if (stage == "downloading_model")
+                            {
+                                card.StageLabel = "Descargando...";
+                            }
+                            else if (stage == "loading_model" || stage == "loading_enhancer")
+                            {
+                                card.StageLabel = "Cargando IA...";
+                            }
+                            else if (stage == "enhance")
+                            {
+                                card.StageLabel = string.Format("HD {0}%", pct);
+                            }
+                            else if (stage == "mask")
+                            {
+                                card.StageLabel = "Detectando...";
+                            }
+                            else if (stage == "compose")
+                            {
+                                card.StageLabel = "Refinando...";
+                            }
+                            card.Invalidate();
+                        }));
+                    }
+                    catch (Exception) { }
+                };
+
+                job.OnComplete = delegate(bool ok, string outputPath, string errorMsg)
+                {
+                    if (this.IsDisposed || !this.IsHandleCreated) return;
+                    try
+                    {
+                        this.BeginInvoke(new MethodInvoker(delegate
+                        {
+                            if (this.IsDisposed || item.Disposed || job.Cancelled) return;
+                            if (item.ActiveJob == job)
+                            {
+                                item.ActiveJob = null;
+                            }
+
+                            if (ok && !string.IsNullOrEmpty(outputPath) && File.Exists(outputPath))
+                            {
+                                item.CachedOutputs[cacheKey] = outputPath;
+                                SwitchItemToFile(item, outputPath, bg, enh, BuildModeBadge(bg, enh), bg == "transparent", true);
+                                if (!HasActiveJobs())
+                                {
+                                    SetStatusText("¡Listo! Arrastra la miniatura a tu editor");
+                                }
+                            }
+                            else
+                            {
+                                card.IsQueued = false;
+                                card.IsProcessing = false;
+                                card.Progress = 0f;
+                                card.StageLabel = string.Empty;
+                                card.Invalidate();
+                                SetStatusText(string.IsNullOrEmpty(errorMsg)
+                                    ? "Error al procesar; usando Original"
+                                    : "Error IA: " + errorMsg);
+                            }
+                            UpdateChrome();
+                        }));
+                    }
+                    catch (Exception) { }
+                };
+
+                item.ActiveJob = job;
+                BgWorker.Enqueue(job);
+                EnsureAnimTimerRunning();
+            }
+
+            private void WireCardHoverAndDrag(GlassCard card, ShelfItem item)
             {
                 bool down = false;
                 Point downPt = Point.Empty;
 
-                ctrl.MouseEnter += delegate { card.SetHovered(true); };
-                ctrl.MouseLeave += delegate { card.SetHovered(false); };
+                card.MouseEnter += delegate { card.SetHovered(true); };
+                card.MouseLeave += delegate { card.SetHovered(false); };
 
-                ctrl.MouseDown += delegate(object s, MouseEventArgs e)
+                card.MouseDown += delegate(object s, MouseEventArgs e)
                 {
                     if (e.Button == MouseButtons.Left)
                     {
@@ -1304,25 +3193,30 @@ namespace DragImageHelper
                         downPt = e.Location;
                     }
                 };
-                ctrl.MouseMove += delegate(object s, MouseEventArgs e)
+                card.MouseMove += delegate(object s, MouseEventArgs e)
                 {
                     if (down && e.Button == MouseButtons.Left)
                     {
                         if (Math.Abs(e.X - downPt.X) > 4 || Math.Abs(e.Y - downPt.Y) > 4)
                         {
                             down = false;
+                            if (card.IsProcessing || card.IsQueued)
+                            {
+                                SetStatusText("Espera un momento, procesando fondo...");
+                                return;
+                            }
                             if (File.Exists(item.FilePath))
                             {
                                 DataObject data = new DataObject(
                                     DataFormats.FileDrop,
                                     new string[] { item.FilePath }
                                 );
-                                ctrl.DoDragDrop(data, DragDropEffects.Copy);
+                                card.DoDragDrop(data, DragDropEffects.Copy);
                             }
                         }
                     }
                 };
-                ctrl.MouseUp += delegate
+                card.MouseUp += delegate
                 {
                     down = false;
                 };
@@ -1333,18 +3227,32 @@ namespace DragImageHelper
                 List<string> paths = new List<string>();
                 for (int i = 0; i < _items.Count; i++)
                 {
-                    if (File.Exists(_items[i].FilePath))
+                    ShelfItem it = _items[i];
+                    if (!it.CardPanel.IsProcessing && !it.CardPanel.IsQueued && File.Exists(it.FilePath))
                     {
-                        paths.Add(_items[i].FilePath);
+                        paths.Add(it.FilePath);
                     }
                 }
-                if (paths.Count == 0) return;
+                if (paths.Count == 0)
+                {
+                    if (HasActiveJobs())
+                    {
+                        SetStatusText("Espera a que termine el procesamiento");
+                    }
+                    return;
+                }
                 DataObject data = new DataObject(DataFormats.FileDrop, paths.ToArray());
                 _dragAllBtn.DoDragDrop(data, DragDropEffects.Copy);
             }
 
             private void RemoveItem(ShelfItem item)
             {
+                item.Disposed = true;
+                if (item.ActiveJob != null)
+                {
+                    item.ActiveJob.Cancelled = true;
+                    item.ActiveJob = null;
+                }
                 _items.Remove(item);
                 _flow.Controls.Remove(item.CardPanel);
                 DisposeCardImages(item.CardPanel);
@@ -1354,12 +3262,19 @@ namespace DragImageHelper
                     _flow.Controls.Add(_emptyZone);
                 }
                 UpdateChrome();
+                UpdateModeHint();
             }
 
             public void ClearItems()
             {
                 for (int i = 0; i < _items.Count; i++)
                 {
+                    _items[i].Disposed = true;
+                    if (_items[i].ActiveJob != null)
+                    {
+                        _items[i].ActiveJob.Cancelled = true;
+                        _items[i].ActiveJob = null;
+                    }
                     _flow.Controls.Remove(_items[i].CardPanel);
                     DisposeCardImages(_items[i].CardPanel);
                     _items[i].CardPanel.Dispose();
@@ -1370,18 +3285,15 @@ namespace DragImageHelper
                     _flow.Controls.Add(_emptyZone);
                 }
                 UpdateChrome();
+                UpdateModeHint();
             }
 
-            private static void DisposeCardImages(Panel card)
+            private static void DisposeCardImages(GlassCard card)
             {
-                for (int i = 0; i < card.Controls.Count; i++)
+                if (card != null && card.Thumbnail != null)
                 {
-                    PictureBox pb = card.Controls[i] as PictureBox;
-                    if (pb != null && pb.Image != null)
-                    {
-                        pb.Image.Dispose();
-                        pb.Image = null;
-                    }
+                    card.Thumbnail.Dispose();
+                    card.Thumbnail = null;
                 }
             }
 

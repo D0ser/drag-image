@@ -71,6 +71,8 @@ test('DragImageHelper.exe responds to PING, STAGE_FILE, CLEAR_SHELF and HIDE_SHE
     assert.equal(pong.type, 'PONG');
     assert.equal(pong.version, '2.0.0');
     assert.equal(pong.id, 't1');
+    assert.equal(pong.bgMode, 'original');
+    assert.equal(typeof pong.bgAvailable, 'boolean');
 
     // Valid 1x1 PNG so ShelfForm LoadThumbnail decodes cleanly too
     const png1x1 = Buffer.from(
@@ -91,6 +93,8 @@ test('DragImageHelper.exe responds to PING, STAGE_FILE, CLEAR_SHELF and HIDE_SHE
     assert.equal(staged.ok, true);
     assert.equal(staged.type, 'STAGED');
     assert.equal(staged.id, 't2');
+    assert.equal(staged.bgMode, 'original');
+    assert.equal(staged.processing, false);
     assert.ok(staged.path);
     stagedPath = staged.path;
 
@@ -120,5 +124,65 @@ test('DragImageHelper.exe responds to PING, STAGE_FILE, CLEAR_SHELF and HIDE_SHE
     if (stagedPath && fs.existsSync(stagedPath)) {
       fs.rmSync(path.dirname(stagedPath), { recursive: true, force: true });
     }
+  }
+});
+
+test('DragImageHelper.exe handles SET_BG_MODE and reflects bgMode in PING', async () => {
+  assert.ok(fs.existsSync(EXE_PATH), 'DragImageHelper.exe must exist');
+
+  const proc = spawn(EXE_PATH, [], { stdio: ['pipe', 'pipe', 'pipe'] });
+  const nextMessage = createResponseReader(proc);
+
+  try {
+    proc.stdin.write(encodeNativeMessage({ id: 'm1', type: 'SET_BG_MODE', bgMode: 'white' }));
+    const setWhite = await nextMessage();
+    assert.equal(setWhite.ok, true);
+    assert.equal(setWhite.type, 'BG_MODE_SET');
+    assert.equal(setWhite.bgMode, 'white');
+
+    proc.stdin.write(encodeNativeMessage({ id: 'm2', type: 'PING' }));
+    const pongWhite = await nextMessage();
+    assert.equal(pongWhite.ok, true);
+    assert.equal(pongWhite.bgMode, 'white');
+
+    proc.stdin.write(encodeNativeMessage({ id: 'm3', type: 'SET_BG_MODE', bgMode: 'transparent' }));
+    const setTrans = await nextMessage();
+    assert.equal(setTrans.ok, true);
+    assert.equal(setTrans.bgMode, 'transparent');
+
+    proc.stdin.write(encodeNativeMessage({ id: 'm4', type: 'SET_BG_MODE', bgMode: 'invalid-mode' }));
+    const setFallback = await nextMessage();
+    assert.equal(setFallback.ok, true);
+    assert.equal(setFallback.bgMode, 'original');
+
+    proc.stdin.write(encodeNativeMessage({ id: 'e1', type: 'SET_ENHANCE_MODE', enhanceMode: '4x' }));
+    const set4x = await nextMessage();
+    assert.equal(set4x.ok, true);
+    assert.equal(set4x.type, 'ENHANCE_MODE_SET');
+    assert.equal(set4x.enhanceMode, '4x');
+
+    proc.stdin.write(encodeNativeMessage({ id: 'e2', type: 'PING' }));
+    const pong4x = await nextMessage();
+    assert.equal(pong4x.ok, true);
+    assert.equal(pong4x.enhanceMode, '4x');
+
+    proc.stdin.write(encodeNativeMessage({ id: 'e3', type: 'SET_ENHANCE_MODE', enhanceMode: '2x' }));
+    const set2x = await nextMessage();
+    assert.equal(set2x.ok, true);
+    assert.equal(set2x.enhanceMode, '2x');
+
+    proc.stdin.write(encodeNativeMessage({ id: 'e4', type: 'SET_ENHANCE_MODE', enhanceMode: '8x-invalid' }));
+    const setOff = await nextMessage();
+    assert.equal(setOff.ok, true);
+    assert.equal(setOff.enhanceMode, 'off');
+  } finally {
+    proc.stdin.end();
+    await new Promise((resolve) => {
+      proc.once('exit', resolve);
+      setTimeout(() => {
+        proc.kill();
+        resolve();
+      }, 2000);
+    });
   }
 });

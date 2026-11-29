@@ -1,0 +1,1129 @@
+import Foundation
+import AppKit
+
+// MARK: - Protocol & Mode Helpers
+
+private let maxMessageBytes = 40 * 1024 * 1024
+private let writeQueue = DispatchQueue(label: "com.dragimage.stdout")
+
+private func normalizeBgMode(_ mode: String?) -> String {
+    let clean = (mode ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+    if clean == "white" || clean == "transparent" {
+        return clean
+    }
+    return "original"
+}
+
+private func normalizeEnhanceMode(_ mode: String?) -> String {
+    let clean = (mode ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+    if clean == "1x" || clean == "2x" || clean == "4x" {
+        return clean
+    }
+    return "off"
+}
+
+private func sendNativeMessage(_ payload: [String: Any]) {
+    guard let jsonData = try? JSONSerialization.data(withJSONObject: payload, options: []) else {
+        return
+    }
+    var len = UInt32(jsonData.count).littleEndian
+    let lenData = Data(bytes: &len, count: 4)
+    writeQueue.sync {
+        let stdoutHandle = FileHandle.standardOutput
+        stdoutHandle.write(lenData)
+        stdoutHandle.write(jsonData)
+    }
+}
+
+private func sanitizeFilename(_ raw: String?) -> String {
+    let input = (raw ?? "").isEmpty ? "imagen.png" : raw!
+    let base = (input as NSString).lastPathComponent
+    let cleaned = base.replacingOccurrences(of: "[<>:\"/\\\\|?*\\x00-\\x1F]", with: "_", options: .regularExpression)
+        .trimmingCharacters(in: .whitespacesAndNewlines)
+    if cleaned.isEmpty || cleaned == "." || cleaned == ".." {
+        return "imagen.png"
+    }
+    return cleaned
+}
+
+private func dragImageTempRoot() -> URL {
+    return URL(fileURLWithPath: NSTemporaryDirectory(), isDirectory: true)
+        .appendingPathComponent("DragImage", isDirectory: true)
+}
+
+private func cleanupOldTempFolders(root: URL) {
+    let fm = FileManager.default
+    guard let entries = try? fm.contentsOfDirectory(at: root, includingPropertiesForKeys: [.contentModificationDateKey], options: []) else {
+        return
+    }
+    let cutoff = Date().addingTimeInterval(-3600)
+    for url in entries {
+        if let vals = try? url.resourceValues(forKeys: [.contentModificationDateKey]),
+           let mod = vals.contentModificationDate,
+           mod < cutoff {
+            try? fm.removeItem(at: url)
+        }
+    }
+}
+
+private func stageFileToTemp(filename: String?, data: Data) throws -> String {
+    if data.isEmpty {
+        throw NSError(domain: "DragImage", code: 1, userInfo: [NSLocalizedDescriptionKey: "Archivo vacío"])
+    }
+    let fm = FileManager.default
+    let root = dragImageTempRoot()
+    try fm.createDirectory(at: root, withIntermediateDirectories: true, attributes: nil)
+    cleanupOldTempFolders(root: root)
+
+    let sub = root.appendingPathComponent(String(UUID().uuidString.prefix(8)), isDirectory: true)
+    try fm.createDirectory(at: sub, withIntermediateDirectories: true, attributes: nil)
+
+    let target = sub.appendingPathComponent(sanitizeFilename(filename))
+    try data.write(to: target, options: .atomic)
+    return target.path
+}
+
+private func executableDir() -> URL {
+    let exePath = CommandLine.arguments.first ?? ""
+    let resolved = URL(fileURLWithPath: exePath).resolvingSymlinksInPath()
+    return resolved.deletingLastPathComponent()
+}
+
+private func findBgWorkerScript() -> String? {
+    let fm = FileManager.default
+    let exeDir = executableDir()
+    let sameDir = exeDir.appendingPathComponent("bg_worker.py").path
+    if fm.fileExists(atPath: sameDir) {
+        return sameDir
+    }
+    let parentDir = exeDir.deletingLastPathComponent().appendingPathComponent("bg_worker.py").path
+    if fm.fileExists(atPath: parentDir) {
+        return parentDir
+    }
+    return nil
+}
+
+private func findPythonExecutable() -> String? {
+    let fm = FileManager.default
+    if let envPy = ProcessInfo.processInfo.environment["DRAGIMAGE_PYTHON"], !envPy.isEmpty, fm.isExecutableFile(atPath: envPy) {
+        return envPy
+    }
+    for candidate in ["/opt/homebrew/bin/python3", "/usr/local/bin/python3", "/usr/bin/python3"] {
+        if fm.isExecutableFile(atPath: candidate) {
+            return candidate
+        }
+    }
+    if let pathEnv = ProcessInfo.processInfo.environment["PATH"] {
+        for dir in pathEnv.split(separator: ":") {
+            let cand = String(dir) + "/python3"
+            if fm.isExecutableFile(atPath: cand) {
+                return cand
+            }
+        }
+    }
+    return nil
+}
+
+private func isBgAvailable() -> Bool {
+    return findPythonExecutable() != nil && findBgWorkerScript() != nil
+}
+
+// MARK: - Persistent Python AI Worker Manager
+
+private final class BgJob {
+    let id: String
+    let inputPath: String
+    let outputPath: String
+    let mode: String
+    let enhanceMode: String
+    var cancelled = false
+    var onStart: (() -> Void)?
+    var onProgress: ((String, Int) -> Void)?
+    var onComplete: ((Bool, String?, String?) -> Void)?
+
+    init(id: String, inputPath: String, outputPath: String, mode: String, enhanceMode: String) {
+        self.id = id
+        self.inputPath = inputPath
+        self.outputPath = outputPath
+        self.mode = mode
+        self.enhanceMode = enhanceMode
+    }
+}
+
+private final class BgWorkerClient {
+    private let lock = NSCondition()
+    private var queue: [BgJob] = []
+    private var shuttingDown = false
+    private var workerStarted = false
+    private var process: Process?
+    private var stdinPipe: Pipe?
+    private var stdoutHandle: FileHandle?
+    private var stdoutBuffer = Data()
+    private var lastActivity = Date()
+
+    func enqueue(_ job: BgJob) {
+        lock.lock()
+        if !shuttingDown {
+            queue.append(job)
+            if !workerStarted {
+                workerStarted = true
+                let t = Thread { [weak self] in
+                    self?.workerLoop()
+                }
+                t.start()
+            }
+            lock.signal()
+        }
+        lock.unlock()
+    }
+
+    func shutdown() {
+        lock.lock()
+        shuttingDown = true
+        for j in queue {
+            j.cancelled = true
+        }
+        queue.removeAll()
+        lock.broadcast()
+        lock.unlock()
+        stopWorkerProcess()
+    }
+
+    private func workerLoop() {
+        while true {
+            lock.lock()
+            while queue.isEmpty && !shuttingDown {
+                let until = Date(timeIntervalSinceNow: 15.0)
+                lock.wait(until: until)
+                if queue.isEmpty && !shuttingDown && process != nil {
+                    if Date().timeIntervalSince(lastActivity) >= 300.0 {
+                        stopWorkerProcess()
+                    }
+                }
+            }
+            if shuttingDown {
+                lock.unlock()
+                break
+            }
+            let job = queue.removeFirst()
+            lock.unlock()
+
+            if job.cancelled { continue }
+            processOneJob(job)
+        }
+        stopWorkerProcess()
+    }
+
+    private func ensureWorkerStarted() -> String? {
+        if let p = process, p.isRunning, stdinPipe != nil, stdoutHandle != nil {
+            return nil
+        }
+        stopWorkerProcess()
+
+        guard let py = findPythonExecutable() else {
+            return "No se encontro python3 instalado"
+        }
+        guard let script = findBgWorkerScript() else {
+            return "No se encontro bg_worker.py"
+        }
+
+        let proc = Process()
+        proc.executableURL = URL(fileURLWithPath: py)
+        proc.arguments = ["-u", script]
+        proc.currentDirectoryURL = URL(fileURLWithPath: script).deletingLastPathComponent()
+
+        var env = ProcessInfo.processInfo.environment
+        env["PYTHONUTF8"] = "1"
+        env["ORT_LOGGING_LEVEL"] = "3"
+        proc.environment = env
+
+        let inPipe = Pipe()
+        let outPipe = Pipe()
+        let errPipe = Pipe()
+        proc.standardInput = inPipe
+        proc.standardOutput = outPipe
+        proc.standardError = errPipe
+
+        // Drain stderr so child never deadlocks on full pipe buffer
+        errPipe.fileHandleForReading.readabilityHandler = { handle in
+            _ = handle.availableData
+        }
+
+        do {
+            try proc.run()
+        } catch {
+            return error.localizedDescription
+        }
+
+        process = proc
+        stdinPipe = inPipe
+        stdoutHandle = outPipe.fileHandleForReading
+        stdoutBuffer.removeAll()
+        return nil
+    }
+
+    private func readStdoutLine() -> String? {
+        guard let handle = stdoutHandle else { return nil }
+        while true {
+            if let nlRange = stdoutBuffer.range(of: Data([0x0A])) {
+                let lineData = stdoutBuffer.subdata(in: 0..<nlRange.lowerBound)
+                stdoutBuffer.removeSubrange(0..<nlRange.upperBound)
+                return String(data: lineData, encoding: .utf8)
+            }
+            let chunk = handle.availableData
+            if chunk.isEmpty {
+                return nil
+            }
+            stdoutBuffer.append(chunk)
+        }
+    }
+
+    private func processOneJob(_ job: BgJob) {
+        job.onStart?()
+        if let err = ensureWorkerStarted() {
+            job.onComplete?(false, nil, err)
+            return
+        }
+
+        let req: [String: Any] = [
+            "id": job.id,
+            "input": job.inputPath,
+            "output": job.outputPath,
+            "mode": job.mode,
+            "enhance": job.enhanceMode
+        ]
+        guard let reqData = try? JSONSerialization.data(withJSONObject: req, options: []),
+              var lineStr = String(data: reqData, encoding: .utf8) else {
+            job.onComplete?(false, nil, "Error serializando solicitud")
+            return
+        }
+        lineStr.append("\n")
+        if let bytes = lineStr.data(using: .utf8) {
+            stdinPipe?.fileHandleForWriting.write(bytes)
+        }
+        lastActivity = Date()
+
+        while let line = readStdoutLine() {
+            let trimmed = line.trimmingCharacters(in: .whitespacesAndNewlines)
+            if trimmed.isEmpty { continue }
+            guard let data = trimmed.data(using: .utf8),
+                  let evt = (try? JSONSerialization.jsonObject(with: data, options: [])) as? [String: Any] else {
+                continue
+            }
+            let evtName = evt["event"] as? String ?? ""
+            if evtName == "loading_model" {
+                if !job.cancelled { job.onProgress?("loading_model", 12) }
+            } else if evtName == "ready" {
+                if !job.cancelled { job.onProgress?("mask", 15) }
+            } else if evtName == "progress" {
+                if (evt["id"] as? String ?? "") == job.id && !job.cancelled {
+                    let stage = evt["stage"] as? String ?? ""
+                    let pct = (evt["pct"] as? NSNumber)?.intValue ?? 50
+                    job.onProgress?(stage, pct)
+                }
+            } else if evtName == "done" {
+                if (evt["id"] as? String ?? "") == job.id {
+                    let ok = evt["ok"] as? Bool ?? false
+                    let output = evt["output"] as? String
+                    let err = evt["error"] as? String
+                    lastActivity = Date()
+                    job.onComplete?(ok, output, err)
+                    return
+                }
+            }
+        }
+
+        stopWorkerProcess()
+        job.onComplete?(false, nil, "El proceso de IA se cerro inesperadamente")
+    }
+
+    private func stopWorkerProcess() {
+        if let handle = stdinPipe?.fileHandleForWriting {
+            if let bye = "{\"cmd\":\"quit\"}\n".data(using: .utf8) {
+                try? handle.write(contentsOf: bye)
+            }
+            try? handle.close()
+        }
+        stdinPipe = nil
+        stdoutHandle = nil
+        if let proc = process {
+            if proc.isRunning {
+                proc.terminate()
+            }
+            process = nil
+        }
+    }
+}
+
+// MARK: - Shelf UI (Liquid Glass NSPanel)
+
+private final class ShelfItem {
+    let originalPath: String
+    var filePath: String
+    var activeBgMode = "original"
+    var activeEnhanceMode = "off"
+    var cachedOutputs: [String: String] = [:]
+    var activeJob: BgJob?
+    var disposed = false
+    weak var cardView: ShelfCardView?
+
+    init(originalPath: String) {
+        self.originalPath = originalPath
+        self.filePath = originalPath
+    }
+}
+
+private final class DragAllBadgeView: NSView, NSDraggingSource {
+    weak var controller: ShelfController?
+    private var downPoint: NSPoint?
+
+    override init(frame frameRect: NSRect) {
+        super.init(frame: frameRect)
+        wantsLayer = true
+        layer?.cornerRadius = 11
+        layer?.backgroundColor = NSColor(calibratedRed: 0.04, green: 0.52, blue: 1.0, alpha: 0.92).cgColor
+        let lbl = NSTextField(labelWithString: "Todos")
+        lbl.font = NSFont.systemFont(ofSize: 11, weight: .bold)
+        lbl.textColor = .white
+        lbl.alignment = .center
+        lbl.frame = NSRect(x: 0, y: 3, width: frameRect.width, height: frameRect.height - 6)
+        addSubview(lbl)
+    }
+
+    required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
+
+    func draggingSession(_ session: NSDraggingSession, sourceOperationMaskFor context: NSDraggingContext) -> NSDragOperation {
+        return .copy
+    }
+
+    override func mouseDown(with event: NSEvent) {
+        downPoint = convert(event.locationInWindow, from: nil)
+    }
+
+    override func mouseDragged(with event: NSEvent) {
+        guard let start = downPoint, let ctrl = controller else { return }
+        let cur = convert(event.locationInWindow, from: nil)
+        if hypot(cur.x - start.x, cur.y - start.y) < 4 { return }
+        downPoint = nil
+
+        let urls = ctrl.readyFileURLs()
+        if urls.isEmpty { return }
+        var dragItems: [NSDraggingItem] = []
+        for url in urls {
+            let item = NSDraggingItem(pasteboardWriter: url as NSURL)
+            item.setDraggingFrame(bounds, contents: nil)
+            dragItems.append(item)
+        }
+        beginDraggingSession(with: dragItems, event: event, source: self)
+    }
+}
+
+private final class ShelfCardView: NSView, NSDraggingSource {
+    let item: ShelfItem
+    weak var controller: ShelfController?
+
+    private let thumbView = NSImageView()
+    private let nameLabel = NSTextField(labelWithString: "")
+    private let badgeLabel = NSTextField(labelWithString: "")
+    private let progressOverlay = NSView()
+    private let progressText = NSTextField(labelWithString: "")
+    private let progressBar = NSProgressIndicator()
+    private let removeButton = NSButton(title: "×", target: nil, action: nil)
+    private var downPoint: NSPoint?
+
+    init(item: ShelfItem, controller: ShelfController) {
+        self.item = item
+        self.controller = controller
+        super.init(frame: NSRect(x: 0, y: 0, width: 100, height: 118))
+
+        wantsLayer = true
+        layer?.cornerRadius = 12
+        layer?.backgroundColor = NSColor(white: 1.0, alpha: 0.08).cgColor
+        layer?.borderWidth = 1
+        layer?.borderColor = NSColor(white: 1.0, alpha: 0.22).cgColor
+
+        thumbView.frame = NSRect(x: 7, y: 30, width: 86, height: 80)
+        thumbView.imageScaling = .scaleProportionallyUpOrDown
+        thumbView.wantsLayer = true
+        thumbView.layer?.cornerRadius = 8
+        thumbView.layer?.backgroundColor = NSColor(calibratedRed: 0.04, green: 0.05, blue: 0.07, alpha: 0.85).cgColor
+        addSubview(thumbView)
+
+        progressOverlay.frame = thumbView.frame
+        progressOverlay.wantsLayer = true
+        progressOverlay.layer?.cornerRadius = 8
+        progressOverlay.layer?.backgroundColor = NSColor(calibratedRed: 0.04, green: 0.04, blue: 0.06, alpha: 0.72).cgColor
+        progressOverlay.isHidden = true
+
+        progressText.frame = NSRect(x: 4, y: 36, width: 78, height: 18)
+        progressText.font = NSFont.systemFont(ofSize: 10.5, weight: .bold)
+        progressText.textColor = .white
+        progressText.alignment = .center
+        progressOverlay.addSubview(progressText)
+
+        progressBar.frame = NSRect(x: 8, y: 12, width: 70, height: 12)
+        progressBar.style = .bar
+        progressBar.isIndeterminate = false
+        progressBar.minValue = 0
+        progressBar.maxValue = 100
+        progressOverlay.addSubview(progressBar)
+        addSubview(progressOverlay)
+
+        badgeLabel.frame = NSRect(x: 10, y: 92, width: 64, height: 15)
+        badgeLabel.font = NSFont.systemFont(ofSize: 8.5, weight: .bold)
+        badgeLabel.textColor = .white
+        badgeLabel.alignment = .center
+        badgeLabel.wantsLayer = true
+        badgeLabel.layer?.cornerRadius = 6
+        badgeLabel.layer?.backgroundColor = NSColor(calibratedRed: 0.06, green: 0.09, blue: 0.16, alpha: 0.85).cgColor
+        badgeLabel.isHidden = true
+        addSubview(badgeLabel)
+
+        removeButton.frame = NSRect(x: 76, y: 94, width: 18, height: 18)
+        removeButton.bezelStyle = .circular
+        removeButton.isBordered = false
+        removeButton.wantsLayer = true
+        removeButton.layer?.cornerRadius = 9
+        removeButton.layer?.backgroundColor = NSColor(calibratedRed: 1.0, green: 0.27, blue: 0.23, alpha: 0.85).cgColor
+        removeButton.contentTintColor = .white
+        removeButton.font = NSFont.systemFont(ofSize: 11, weight: .bold)
+        removeButton.target = self
+        removeButton.action = #selector(onRemoveClicked)
+        addSubview(removeButton)
+
+        nameLabel.frame = NSRect(x: 6, y: 6, width: 88, height: 18)
+        nameLabel.font = NSFont.systemFont(ofSize: 10.5, weight: .regular)
+        nameLabel.textColor = NSColor(white: 0.95, alpha: 1.0)
+        nameLabel.alignment = .center
+        nameLabel.lineBreakMode = .byTruncatingMiddle
+        addSubview(nameLabel)
+
+        refreshDisplay()
+    }
+
+    required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
+
+    @objc private func onRemoveClicked() {
+        controller?.removeItem(item)
+    }
+
+    func refreshDisplay() {
+        nameLabel.stringValue = URL(fileURLWithPath: item.filePath).lastPathComponent
+        thumbView.image = NSImage(contentsOfFile: item.filePath)
+        let badge = controller?.buildModeBadge(bg: item.activeBgMode, enh: item.activeEnhanceMode) ?? ""
+        if badge.isEmpty {
+            badgeLabel.isHidden = true
+        } else {
+            badgeLabel.stringValue = " \(badge) "
+            badgeLabel.sizeToFit()
+            let w = min(64, max(28, badgeLabel.frame.width + 6))
+            badgeLabel.frame = NSRect(x: 10, y: 92, width: w, height: 15)
+            badgeLabel.isHidden = false
+        }
+    }
+
+    func setProgress(busy: Bool, text: String, pct: Int) {
+        progressOverlay.isHidden = !busy
+        progressText.stringValue = text
+        progressBar.doubleValue = Double(max(4, min(100, pct)))
+    }
+
+    func draggingSession(_ session: NSDraggingSession, sourceOperationMaskFor context: NSDraggingContext) -> NSDragOperation {
+        return .copy
+    }
+
+    override func mouseDown(with event: NSEvent) {
+        downPoint = convert(event.locationInWindow, from: nil)
+    }
+
+    override func mouseDragged(with event: NSEvent) {
+        guard let start = downPoint, progressOverlay.isHidden else { return }
+        let cur = convert(event.locationInWindow, from: nil)
+        if hypot(cur.x - start.x, cur.y - start.y) < 4 { return }
+        downPoint = nil
+
+        guard FileManager.default.fileExists(atPath: item.filePath) else { return }
+        let url = URL(fileURLWithPath: item.filePath) as NSURL
+        let dragItem = NSDraggingItem(pasteboardWriter: url)
+        dragItem.setDraggingFrame(thumbView.frame, contents: thumbView.image)
+        beginDraggingSession(with: [dragItem], event: event, source: self)
+    }
+
+    override func menu(for event: NSEvent) -> NSMenu? {
+        return controller?.buildContextMenu(for: item)
+    }
+}
+
+private final class DropContainerView: NSView {
+    weak var controller: ShelfController?
+
+    override init(frame frameRect: NSRect) {
+        super.init(frame: frameRect)
+        registerForDraggedTypes([.fileURL])
+    }
+
+    required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
+
+    override func draggingEntered(_ sender: NSDraggingInfo) -> NSDragOperation {
+        return .copy
+    }
+
+    override func performDragOperation(_ sender: NSDraggingInfo) -> Bool {
+        guard let urls = sender.draggingPasteboard.readObjects(forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true]) as? [URL] else {
+            return false
+        }
+        for url in urls {
+            controller?.addFile(url.path, bgMode: controller?.currentBgMode ?? "original", enhanceMode: controller?.currentEnhanceMode ?? "off")
+        }
+        return !urls.isEmpty
+    }
+}
+
+private final class ShelfController: NSObject {
+    var currentBgMode = "original"
+    var currentEnhanceMode = "off"
+    let worker = BgWorkerClient()
+
+    private var panel: NSPanel?
+    private var bgSegment: NSSegmentedControl?
+    private var enhSegment: NSSegmentedControl?
+    private var countLabel: NSTextField?
+    private var footerLabel: NSTextField?
+    private var emptyLabel: NSTextField?
+    private var gridContainer: NSView?
+    private var items: [ShelfItem] = []
+
+    private func ensurePanel() {
+        if panel != nil { return }
+
+        let width: CGFloat = 356
+        let height: CGFloat = 362
+        let p = NSPanel(
+            contentRect: NSRect(x: 200, y: 200, width: width, height: height),
+            styleMask: [.borderless, .nonactivatingPanel],
+            backing: .buffered,
+            defer: false
+        )
+        p.isFloatingPanel = true
+        p.level = .floating
+        p.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
+        p.isOpaque = false
+        p.backgroundColor = .clear
+        p.hasShadow = true
+        p.isMovableByWindowBackground = true
+
+        let glass = NSVisualEffectView(frame: NSRect(x: 0, y: 0, width: width, height: height))
+        glass.material = .hudWindow
+        glass.blendingMode = .behindWindow
+        glass.state = .active
+        glass.appearance = NSAppearance(named: .darkAqua)
+        glass.wantsLayer = true
+        glass.layer?.cornerRadius = 14
+        glass.layer?.masksToBounds = true
+        glass.layer?.borderWidth = 1
+        glass.layer?.borderColor = NSColor(white: 1.0, alpha: 0.25).cgColor
+
+        let dropRoot = DropContainerView(frame: glass.bounds)
+        dropRoot.controller = self
+        glass.addSubview(dropRoot)
+
+        // Header
+        let titleLbl = NSTextField(labelWithString: "DragImage")
+        titleLbl.frame = NSRect(x: 14, y: height - 34, width: 92, height: 20)
+        titleLbl.font = NSFont.systemFont(ofSize: 13, weight: .bold)
+        titleLbl.textColor = .white
+        dropRoot.addSubview(titleLbl)
+
+        let cnt = NSTextField(labelWithString: "0")
+        cnt.frame = NSRect(x: 108, y: height - 33, width: 28, height: 18)
+        cnt.font = NSFont.systemFont(ofSize: 11, weight: .bold)
+        cnt.textColor = NSColor(white: 0.9, alpha: 1.0)
+        cnt.alignment = .center
+        cnt.wantsLayer = true
+        cnt.layer?.cornerRadius = 9
+        cnt.layer?.backgroundColor = NSColor(white: 1.0, alpha: 0.14).cgColor
+        dropRoot.addSubview(cnt)
+        countLabel = cnt
+
+        let dragAll = DragAllBadgeView(frame: NSRect(x: 170, y: height - 35, width: 64, height: 22))
+        dragAll.controller = self
+        dropRoot.addSubview(dragAll)
+
+        let clearBtn = NSButton(title: "Limpiar", target: self, action: #selector(onClearClicked))
+        clearBtn.frame = NSRect(x: 240, y: height - 36, width: 68, height: 24)
+        clearBtn.bezelStyle = .rounded
+        dropRoot.addSubview(clearBtn)
+
+        let closeBtn = NSButton(title: "×", target: self, action: #selector(onCloseClicked))
+        closeBtn.frame = NSRect(x: 314, y: height - 35, width: 26, height: 22)
+        closeBtn.bezelStyle = .circular
+        dropRoot.addSubview(closeBtn)
+
+        // Mode bars
+        let bgSeg = NSSegmentedControl(labels: ["Original", "Blanco", "Sin fondo"], trackingMode: .selectOne, target: self, action: #selector(onBgSegmentChanged(_:)))
+        bgSeg.frame = NSRect(x: 12, y: height - 72, width: width - 24, height: 26)
+        bgSegment = bgSeg
+        dropRoot.addSubview(bgSeg)
+
+        let enhSeg = NSSegmentedControl(labels: ["IA Off", "1x", "2x", "4x"], trackingMode: .selectOne, target: self, action: #selector(onEnhanceSegmentChanged(_:)))
+        enhSeg.frame = NSRect(x: 12, y: height - 102, width: width - 24, height: 24)
+        enhSegment = enhSeg
+        dropRoot.addSubview(enhSeg)
+
+        // Scroll grid
+        let scroll = NSScrollView(frame: NSRect(x: 10, y: 32, width: width - 20, height: height - 142))
+        scroll.drawsBackground = false
+        scroll.hasVerticalScroller = true
+        let doc = NSView(frame: NSRect(x: 0, y: 0, width: width - 20, height: height - 142))
+        scroll.documentView = doc
+        gridContainer = doc
+        dropRoot.addSubview(scroll)
+
+        let empty = NSTextField(labelWithString: "Suelta imágenes aquí\no usa Alt+Clic / clic derecho en Chrome")
+        empty.frame = NSRect(x: 16, y: 76, width: width - 52, height: 48)
+        empty.alignment = .center
+        empty.textColor = NSColor(white: 0.78, alpha: 1.0)
+        empty.font = NSFont.systemFont(ofSize: 12, weight: .medium)
+        doc.addSubview(empty)
+        emptyLabel = empty
+
+        // Footer
+        let footer = NSTextField(labelWithString: "Arrastra cualquier miniatura a tu editor favorito")
+        footer.frame = NSRect(x: 12, y: 7, width: width - 24, height: 18)
+        footer.alignment = .center
+        footer.font = NSFont.systemFont(ofSize: 11, weight: .regular)
+        footer.textColor = NSColor(white: 0.85, alpha: 1.0)
+        footer.lineBreakMode = .byTruncatingTail
+        dropRoot.addSubview(footer)
+        footerLabel = footer
+
+        p.contentView = glass
+        panel = p
+        syncModeSegments()
+    }
+
+    @objc private func onClearClicked() {
+        clearItems()
+    }
+
+    @objc private func onCloseClicked() {
+        panel?.orderOut(nil)
+    }
+
+    @objc private func onBgSegmentChanged(_ sender: NSSegmentedControl) {
+        let modes = ["original", "white", "transparent"]
+        let idx = sender.selectedSegment
+        if idx >= 0 && idx < modes.count {
+            currentBgMode = modes[idx]
+            sendNativeMessage(["type": "BG_MODE_CHANGED", "bgMode": currentBgMode])
+            updateModeHint()
+        }
+    }
+
+    @objc private func onEnhanceSegmentChanged(_ sender: NSSegmentedControl) {
+        let modes = ["off", "1x", "2x", "4x"]
+        let idx = sender.selectedSegment
+        if idx >= 0 && idx < modes.count {
+            currentEnhanceMode = modes[idx]
+            sendNativeMessage(["type": "ENHANCE_MODE_CHANGED", "enhanceMode": currentEnhanceMode])
+            updateModeHint()
+        }
+    }
+
+    func setModesFromHost(bgMode: String?, enhanceMode: String?) {
+        if let bg = bgMode { currentBgMode = normalizeBgMode(bg) }
+        if let enh = enhanceMode { currentEnhanceMode = normalizeEnhanceMode(enh) }
+        syncModeSegments()
+        updateModeHint()
+    }
+
+    private func syncModeSegments() {
+        let bgIdx = currentBgMode == "white" ? 1 : (currentBgMode == "transparent" ? 2 : 0)
+        bgSegment?.selectedSegment = bgIdx
+        let enhIdx = currentEnhanceMode == "1x" ? 1 : (currentEnhanceMode == "2x" ? 2 : (currentEnhanceMode == "4x" ? 3 : 0))
+        enhSegment?.selectedSegment = enhIdx
+    }
+
+    private func updateModeHint() {
+        if currentBgMode == "original" && currentEnhanceMode == "off" {
+            footerLabel?.stringValue = "Arrastra cualquier miniatura a tu editor favorito"
+        } else if !isBgAvailable() {
+            footerLabel?.stringValue = "python3/rembg no detectado; usando Original"
+        } else {
+            footerLabel?.stringValue = "Modo activo: \(currentBgMode) | IA: \(currentEnhanceMode)"
+        }
+    }
+
+    func showShelfAt(x: Int?, y: Int?) {
+        ensurePanel()
+        guard let p = panel else { return }
+        if let screen = NSScreen.main {
+            let area = screen.visibleFrame
+            var tx = area.maxX - p.frame.width - 24
+            var ty = area.minY + 24
+            if let px = x, let py = y {
+                tx = CGFloat(px) + 18
+                ty = screen.frame.height - CGFloat(py) - (p.frame.height / 2)
+            }
+            tx = max(area.minX + 8, min(area.maxX - p.frame.width - 8, tx))
+            ty = max(area.minY + 8, min(area.maxY - p.frame.height - 8, ty))
+            p.setFrameOrigin(NSPoint(x: tx, y: ty))
+        }
+        p.orderFront(nil)
+    }
+
+    func hideShelf() {
+        panel?.orderOut(nil)
+    }
+
+    func toggleShelf(x: Int?, y: Int?) {
+        if let p = panel, p.isVisible {
+            p.orderOut(nil)
+        } else {
+            showShelfAt(x: x, y: y)
+        }
+    }
+
+    func addFile(_ path: String, bgMode: String, enhanceMode: String) {
+        guard FileManager.default.fileExists(atPath: path) else { return }
+        if items.contains(where: { $0.originalPath == path || $0.filePath == path }) {
+            return
+        }
+        ensurePanel()
+        let item = ShelfItem(originalPath: path)
+        let card = ShelfCardView(item: item, controller: self)
+        item.cardView = card
+        items.append(item)
+        gridContainer?.addSubview(card)
+        layoutCards()
+
+        let bg = normalizeBgMode(bgMode)
+        let enh = normalizeEnhanceMode(enhanceMode)
+        if (bg != "original" || enh != "off") && isBgAvailable() {
+            startProcessing(item: item, bgMode: bg, enhanceMode: enh)
+        }
+    }
+
+    func removeItem(_ item: ShelfItem) {
+        item.disposed = true
+        item.activeJob?.cancelled = true
+        item.cardView?.removeFromSuperview()
+        items.removeAll(where: { $0 === item })
+        layoutCards()
+    }
+
+    func clearItems() {
+        for item in items {
+            item.disposed = true
+            item.activeJob?.cancelled = true
+            item.cardView?.removeFromSuperview()
+        }
+        items.removeAll()
+        layoutCards()
+    }
+
+    private func layoutCards() {
+        countLabel?.stringValue = "\(items.count)"
+        emptyLabel?.isHidden = !items.isEmpty
+        guard let doc = gridContainer else { return }
+        let cols = 3
+        let cardW: CGFloat = 100
+        let cardH: CGFloat = 118
+        let gap: CGFloat = 8
+        let rows = max(1, (items.count + cols - 1) / cols)
+        let totalH = max(220, CGFloat(rows) * (cardH + gap) + 12)
+        doc.frame = NSRect(x: 0, y: 0, width: doc.frame.width, height: totalH)
+        for (i, item) in items.enumerated() {
+            let col = i % cols
+            let row = i / cols
+            let x = 8 + CGFloat(col) * (cardW + gap)
+            let y = totalH - CGFloat(row + 1) * (cardH + gap)
+            item.cardView?.frame = NSRect(x: x, y: y, width: cardW, height: cardH)
+        }
+    }
+
+    func readyFileURLs() -> [URL] {
+        return items.compactMap { FileManager.default.fileExists(atPath: $0.filePath) ? URL(fileURLWithPath: $0.filePath) : nil }
+    }
+
+    func buildModeBadge(bg: String, enh: String) -> String {
+        var base = ""
+        if bg == "transparent" { base = "PNG" }
+        else if bg == "white" { base = "BLANCO" }
+        if enh != "off" {
+            let up = enh.uppercased()
+            return base.isEmpty ? "HD \(up)" : "\(base) \(up)"
+        }
+        return base
+    }
+
+    func buildContextMenu(for item: ShelfItem) -> NSMenu {
+        let menu = NSMenu()
+        let bgChoices: [(String, String)] = [("Original", "original"), ("Fondo blanco", "white"), ("Sin fondo (Transparente)", "transparent")]
+        for (title, val) in bgChoices {
+            let mi = NSMenuItem(title: title, action: #selector(onContextAction(_:)), keyEquivalent: "")
+            mi.target = self
+            mi.representedObject = [item, "bg", val]
+            mi.state = (item.activeBgMode == val) ? .on : .off
+            menu.addItem(mi)
+        }
+        menu.addItem(.separator())
+        let enhChoices: [(String, String)] = [("Mejorar: Off", "off"), ("Mejorar: 1x", "1x"), ("Mejorar: 2x", "2x"), ("Mejorar: 4x", "4x")]
+        for (title, val) in enhChoices {
+            let mi = NSMenuItem(title: title, action: #selector(onContextAction(_:)), keyEquivalent: "")
+            mi.target = self
+            mi.representedObject = [item, "enh", val]
+            mi.state = (item.activeEnhanceMode == val) ? .on : .off
+            menu.addItem(mi)
+        }
+        menu.addItem(.separator())
+        let rm = NSMenuItem(title: "Quitar del estante", action: #selector(onContextAction(_:)), keyEquivalent: "")
+        rm.target = self
+        rm.representedObject = [item, "rm", ""]
+        menu.addItem(rm)
+        return menu
+    }
+
+    @objc private func onContextAction(_ sender: NSMenuItem) {
+        guard let arr = sender.representedObject as? [Any],
+              arr.count == 3,
+              let item = arr[0] as? ShelfItem,
+              let kind = arr[1] as? String,
+              let val = arr[2] as? String else {
+            return
+        }
+        if kind == "rm" {
+            removeItem(item)
+        } else if kind == "bg" {
+            startProcessing(item: item, bgMode: val, enhanceMode: item.activeEnhanceMode)
+        } else if kind == "enh" {
+            startProcessing(item: item, bgMode: item.activeBgMode, enhanceMode: val)
+        }
+    }
+
+    private func startProcessing(item: ShelfItem, bgMode: String, enhanceMode: String) {
+        let bg = normalizeBgMode(bgMode)
+        let enh = normalizeEnhanceMode(enhanceMode)
+        item.activeJob?.cancelled = true
+
+        if bg == "original" && enh == "off" {
+            item.filePath = item.originalPath
+            item.activeBgMode = "original"
+            item.activeEnhanceMode = "off"
+            item.cardView?.setProgress(busy: false, text: "", pct: 0)
+            item.cardView?.refreshDisplay()
+            return
+        }
+
+        let cacheKey = "\(bg)|\(enh)"
+        if let cached = item.cachedOutputs[cacheKey], FileManager.default.fileExists(atPath: cached) {
+            item.filePath = cached
+            item.activeBgMode = bg
+            item.activeEnhanceMode = enh
+            item.cardView?.setProgress(busy: false, text: "", pct: 0)
+            item.cardView?.refreshDisplay()
+            return
+        }
+
+        let outDir = dragImageTempRoot().appendingPathComponent("bg_\(String(UUID().uuidString.prefix(8)))", isDirectory: true)
+        try? FileManager.default.createDirectory(at: outDir, withIntermediateDirectories: true, attributes: nil)
+        let baseName = URL(fileURLWithPath: item.originalPath).deletingPathExtension().lastPathComponent
+        var suffix = ""
+        if bg == "white" { suffix += "_blanco" }
+        else if bg == "transparent" { suffix += "_transparente" }
+        if enh != "off" { suffix += "_\(enh)" }
+        let outPath = outDir.appendingPathComponent("\(baseName)\(suffix).png").path
+
+        let job = BgJob(id: UUID().uuidString.replacingOccurrences(of: "-", with: ""), inputPath: item.originalPath, outputPath: outPath, mode: bg, enhanceMode: enh)
+        item.activeJob = job
+        item.cardView?.setProgress(busy: true, text: "En cola...", pct: 5)
+
+        job.onStart = {
+            DispatchQueue.main.async {
+                if item.disposed || job.cancelled { return }
+                item.cardView?.setProgress(busy: true, text: enh != "off" ? "HD \(enh.uppercased())" : "Procesando...", pct: 10)
+            }
+        }
+        job.onProgress = { stage, pct in
+            DispatchQueue.main.async {
+                if item.disposed || job.cancelled { return }
+                var lbl = "\(pct)%"
+                if stage == "downloading_model" { lbl = "Descargando..." }
+                else if stage == "loading_model" || stage == "loading_enhancer" { lbl = "Cargando IA..." }
+                else if stage == "enhance" { lbl = "HD \(pct)%" }
+                else if stage == "mask" { lbl = "Detectando..." }
+                else if stage == "compose" { lbl = "Refinando..." }
+                item.cardView?.setProgress(busy: true, text: lbl, pct: pct)
+                self.footerLabel?.stringValue = "Procesando con IA... \(pct)%"
+            }
+        }
+        job.onComplete = { ok, path, err in
+            DispatchQueue.main.async {
+                if item.disposed || job.cancelled { return }
+                if ok, let p = path, FileManager.default.fileExists(atPath: p) {
+                    item.cachedOutputs[cacheKey] = p
+                    item.filePath = p
+                    item.activeBgMode = bg
+                    item.activeEnhanceMode = enh
+                    item.cardView?.setProgress(busy: false, text: "", pct: 0)
+                    item.cardView?.refreshDisplay()
+                    self.footerLabel?.stringValue = "¡Listo! Arrastra la miniatura a tu editor"
+                } else {
+                    item.cardView?.setProgress(busy: false, text: "", pct: 0)
+                    self.footerLabel?.stringValue = err ?? "Error procesando; usando Original"
+                }
+            }
+        }
+        worker.enqueue(job)
+    }
+}
+
+// MARK: - Native Messaging Read Loop
+
+private func readExact(_ handle: FileHandle, count: Int) -> Data? {
+    var collected = Data()
+    while collected.count < count {
+        let chunk = handle.readData(ofLength: count - collected.count)
+        if chunk.isEmpty {
+            return nil
+        }
+        collected.append(chunk)
+    }
+    return collected
+}
+
+private func startStdioLoop(controller: ShelfController) {
+    let stdinHandle = FileHandle.standardInput
+    DispatchQueue(label: "com.dragimage.stdin").async {
+        while let lenData = readExact(stdinHandle, count: 4) {
+            let msgLen = lenData.withUnsafeBytes { ptr -> Int in
+                let raw = ptr.load(as: UInt32.self)
+                return Int(UInt32(littleEndian: raw))
+            }
+            if msgLen <= 0 || msgLen > maxMessageBytes {
+                break
+            }
+            guard let payloadData = readExact(stdinHandle, count: msgLen),
+                  let msg = (try? JSONSerialization.jsonObject(with: payloadData, options: [])) as? [String: Any] else {
+                break
+            }
+
+            let reqId = msg["id"] as? String ?? ""
+            let msgType = msg["type"] as? String ?? ""
+
+            switch msgType {
+            case "PING":
+                sendNativeMessage([
+                    "ok": true,
+                    "type": "PONG",
+                    "id": reqId,
+                    "version": "2.0.0",
+                    "platform": "macos",
+                    "bgMode": controller.currentBgMode,
+                    "enhanceMode": controller.currentEnhanceMode,
+                    "bgAvailable": isBgAvailable()
+                ])
+
+            case "SET_BG_MODE":
+                let mode = normalizeBgMode(msg["bgMode"] as? String)
+                let enhOpt = msg["enhanceMode"] as? String
+                DispatchQueue.main.async {
+                    controller.setModesFromHost(bgMode: mode, enhanceMode: enhOpt)
+                }
+                sendNativeMessage([
+                    "ok": true,
+                    "type": "BG_MODE_SET",
+                    "id": reqId,
+                    "bgMode": mode,
+                    "enhanceMode": enhOpt != nil ? normalizeEnhanceMode(enhOpt) : controller.currentEnhanceMode
+                ])
+
+            case "SET_ENHANCE_MODE":
+                let enh = normalizeEnhanceMode(msg["enhanceMode"] as? String)
+                DispatchQueue.main.async {
+                    controller.setModesFromHost(bgMode: nil, enhanceMode: enh)
+                }
+                sendNativeMessage([
+                    "ok": true,
+                    "type": "ENHANCE_MODE_SET",
+                    "id": reqId,
+                    "enhanceMode": enh
+                ])
+
+            case "STAGE_FILE":
+                let filename = msg["filename"] as? String
+                let b64 = msg["base64"] as? String ?? ""
+                let addToShelf = msg["addToShelf"] as? Bool ?? true
+                let showShelf = msg["showShelf"] as? Bool ?? false
+                let x = (msg["x"] as? NSNumber)?.intValue
+                let y = (msg["y"] as? NSNumber)?.intValue
+                let reqBg = msg["bgMode"] as? String
+                let reqEnh = msg["enhanceMode"] as? String
+                let effectiveBg = (reqBg != nil && !reqBg!.isEmpty) ? normalizeBgMode(reqBg) : controller.currentBgMode
+                let effectiveEnh = (reqEnh != nil && !reqEnh!.isEmpty) ? normalizeEnhanceMode(reqEnh) : controller.currentEnhanceMode
+
+                guard let rawBytes = Data(base64Encoded: b64),
+                      let stagedPath = try? stageFileToTemp(filename: filename, data: rawBytes) else {
+                    sendNativeMessage(["ok": false, "id": reqId, "error": "Error guardando archivo temporal"])
+                    continue
+                }
+
+                if addToShelf || showShelf {
+                    DispatchQueue.main.async {
+                        if addToShelf {
+                            controller.addFile(stagedPath, bgMode: effectiveBg, enhanceMode: effectiveEnh)
+                        }
+                        if showShelf {
+                            controller.showShelfAt(x: x, y: y)
+                        }
+                    }
+                }
+
+                sendNativeMessage([
+                    "ok": true,
+                    "type": "STAGED",
+                    "id": reqId,
+                    "path": stagedPath,
+                    "bgMode": effectiveBg,
+                    "enhanceMode": effectiveEnh,
+                    "processing": (effectiveBg != "original" || effectiveEnh != "off") && isBgAvailable()
+                ])
+
+            case "SHOW_SHELF":
+                let x = (msg["x"] as? NSNumber)?.intValue
+                let y = (msg["y"] as? NSNumber)?.intValue
+                DispatchQueue.main.async { controller.showShelfAt(x: x, y: y) }
+                sendNativeMessage(["ok": true, "type": "SHELF_SHOWN", "id": reqId])
+
+            case "HIDE_SHELF":
+                DispatchQueue.main.async { controller.hideShelf() }
+                sendNativeMessage(["ok": true, "type": "SHELF_HIDDEN", "id": reqId])
+
+            case "TOGGLE_SHELF":
+                let x = (msg["x"] as? NSNumber)?.intValue
+                let y = (msg["y"] as? NSNumber)?.intValue
+                DispatchQueue.main.async { controller.toggleShelf(x: x, y: y) }
+                sendNativeMessage(["ok": true, "type": "SHELF_TOGGLED", "id": reqId])
+
+            case "CLEAR_SHELF":
+                DispatchQueue.main.async { controller.clearItems() }
+                sendNativeMessage(["ok": true, "type": "SHELF_CLEARED", "id": reqId])
+
+            default:
+                sendNativeMessage(["ok": false, "id": reqId, "error": "unknown_type"])
+            }
+        }
+
+        controller.worker.shutdown()
+        DispatchQueue.main.async {
+            NSApp.terminate(nil)
+            exit(0)
+        }
+    }
+}
+
+let app = NSApplication.shared
+app.setActivationPolicy(.accessory)
+let controller = ShelfController()
+startStdioLoop(controller: controller)
+app.run()

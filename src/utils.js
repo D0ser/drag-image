@@ -12,8 +12,225 @@
     convertWebpAvif: true,
     unlockNormalDrag: true,
     altPierceMode: true,
+    bgMode: 'original',
+    enhanceMode: 'off',
+    shelfShortcut: 'Ctrl+Alt+D',
+    themeMode: 'auto',
     disabledHosts: []
   };
+
+  /**
+   * Normalize background processing mode to one of: 'original', 'white', 'transparent'.
+   * @param {string} mode
+   * @returns {'original'|'white'|'transparent'}
+   */
+  function normalizeBgMode(mode) {
+    if (typeof mode !== 'string') return 'original';
+    const clean = mode.trim().toLowerCase();
+    if (clean === 'white' || clean === 'transparent') {
+      return clean;
+    }
+    return 'original';
+  }
+
+  /**
+   * Normalize neural photo enhancer mode to one of: 'off', '1x', '2x', '4x'.
+   * @param {string} mode
+   * @returns {'off'|'1x'|'2x'|'4x'}
+   */
+  function normalizeEnhanceMode(mode) {
+    if (typeof mode !== 'string') return 'off';
+    const clean = mode.trim().toLowerCase();
+    if (clean === '1x' || clean === '2x' || clean === '4x') {
+      return clean;
+    }
+    return 'off';
+  }
+
+  /**
+   * Normalize UI theme mode to one of: 'auto', 'dark', 'light'.
+   * @param {string} mode
+   * @returns {'auto'|'dark'|'light'}
+   */
+  function normalizeThemeMode(mode) {
+    if (typeof mode !== 'string') return 'auto';
+    const clean = mode.trim().toLowerCase();
+    if (clean === 'dark' || clean === 'light') {
+      return clean;
+    }
+    return 'auto';
+  }
+
+  const SHORTCUT_CONFLICTS = {
+    'Ctrl+C': 'Copiar en el sistema/navegador',
+    'Ctrl+V': 'Pegar en el sistema/navegador',
+    'Ctrl+X': 'Cortar en el sistema/navegador',
+    'Ctrl+Z': 'Deshacer en el sistema/navegador',
+    'Ctrl+Y': 'Rehacer en el sistema/navegador',
+    'Ctrl+A': 'Seleccionar todo',
+    'Ctrl+T': 'Nueva pestaña en Chrome',
+    'Ctrl+W': 'Cerrar pestaña en Chrome',
+    'Ctrl+N': 'Nueva ventana en Chrome',
+    'Ctrl+R': 'Recargar página en Chrome',
+    'Ctrl+L': 'Barra de direcciones en Chrome',
+    'Ctrl+F': 'Buscar en la página',
+    'Ctrl+P': 'Imprimir en Chrome',
+    'Ctrl+S': 'Guardar en Chrome/Photoshop',
+    'Ctrl+H': 'Historial de Chrome',
+    'Ctrl+J': 'Descargas de Chrome',
+    'Ctrl+D': 'Guardar marcador en Chrome',
+    'Ctrl+Shift+T': 'Reabrir pestaña cerrada en Chrome',
+    'Ctrl+Shift+N': 'Ventana incógnito en Chrome',
+    'Ctrl+Shift+I': 'Herramientas de desarrollador',
+    'Ctrl+Shift+J': 'Consola de desarrollador',
+    'Alt+F4': 'Cerrar ventana activa en Windows',
+    F5: 'Recargar página',
+    F11: 'Pantalla completa',
+    F12: 'Herramientas de desarrollador'
+  };
+
+  function resolveShortcutKey(rawToken) {
+    if (!rawToken || typeof rawToken !== 'string') return null;
+    const token = rawToken.trim();
+    if (/^[a-zA-Z]$/.test(token)) {
+      const upper = token.toUpperCase();
+      return { key: upper, code: `Key${upper}`, vk: upper.charCodeAt(0), isFn: false };
+    }
+    if (/^[0-9]$/.test(token)) {
+      return { key: token, code: `Digit${token}`, vk: 48 + Number(token), isFn: false };
+    }
+    const fnMatch = /^F([1-9]|1[0-2])$/i.exec(token);
+    if (fnMatch) {
+      const num = Number(fnMatch[1]);
+      return { key: `F${num}`, code: `F${num}`, vk: 111 + num, isFn: true };
+    }
+    return null;
+  }
+
+  /**
+   * Parse a keyboard shortcut string such as "Ctrl+Alt+D" into normalized metadata.
+   * Non-function keys require Ctrl or Alt so typing isn't intercepted.
+   * @param {string} raw
+   * @returns {{label:string,ctrl:boolean,alt:boolean,shift:boolean,key:string,code:string,mods:number,vk:number}|null}
+   */
+  function parseShortcut(raw) {
+    if (typeof raw !== 'string') return null;
+    const parts = raw
+      .split('+')
+      .map((p) => p.trim())
+      .filter(Boolean);
+    if (parts.length === 0) return null;
+
+    let ctrl = false;
+    let alt = false;
+    let shift = false;
+    let keyToken = null;
+
+    for (const part of parts) {
+      const low = part.toLowerCase();
+      if (low === 'ctrl' || low === 'control') {
+        ctrl = true;
+      } else if (low === 'alt' || low === 'option') {
+        alt = true;
+      } else if (low === 'shift') {
+        shift = true;
+      } else if (keyToken === null) {
+        keyToken = part;
+      } else {
+        return null;
+      }
+    }
+
+    const resolved = resolveShortcutKey(keyToken);
+    if (!resolved) return null;
+
+    if (!ctrl && !alt && !shift) return null;
+    if (!resolved.isFn && !ctrl && !alt) return null;
+
+    const labelParts = [];
+    if (ctrl) labelParts.push('Ctrl');
+    if (alt) labelParts.push('Alt');
+    if (shift) labelParts.push('Shift');
+    labelParts.push(resolved.key);
+
+    return {
+      label: labelParts.join('+'),
+      ctrl,
+      alt,
+      shift,
+      key: resolved.key,
+      code: resolved.code,
+      mods: (alt ? 1 : 0) | (ctrl ? 2 : 0) | (shift ? 4 : 0),
+      vk: resolved.vk
+    };
+  }
+
+  /**
+   * Format a browser KeyboardEvent into a canonical shortcut label, or null if incomplete/invalid.
+   * @param {KeyboardEvent} e
+   * @returns {string|null}
+   */
+  function formatShortcutFromEvent(e) {
+    if (!e || e.metaKey) return null;
+    const ignored = new Set(['Control', 'Alt', 'Shift', 'Meta', 'AltGraph']);
+    if (e.key && ignored.has(e.key)) return null;
+
+    let keyPart = null;
+    if (e.code && /^Key([A-Z])$/.test(e.code)) {
+      keyPart = e.code.slice(3);
+    } else if (e.code && /^Digit([0-9])$/.test(e.code)) {
+      keyPart = e.code.slice(5);
+    } else if (e.code && /^F([1-9]|1[0-2])$/.test(e.code)) {
+      keyPart = e.code;
+    } else if (e.key) {
+      keyPart = e.key;
+    }
+
+    if (!keyPart) return null;
+    const parts = [];
+    if (e.ctrlKey) parts.push('Ctrl');
+    if (e.altKey) parts.push('Alt');
+    if (e.shiftKey) parts.push('Shift');
+    parts.push(keyPart);
+    const parsed = parseShortcut(parts.join('+'));
+    return parsed ? parsed.label : null;
+  }
+
+  /**
+   * Check whether a KeyboardEvent matches a configured shortcut string.
+   * @param {KeyboardEvent} e
+   * @param {string} shortcutStr
+   * @returns {boolean}
+   */
+  function matchesShortcutEvent(e, shortcutStr) {
+    if (!e || e.metaKey) return false;
+    const parsed = parseShortcut(shortcutStr) || parseShortcut('Ctrl+Alt+D');
+    if (!parsed) return false;
+    if (
+      Boolean(e.ctrlKey) !== parsed.ctrl ||
+      Boolean(e.altKey) !== parsed.alt ||
+      Boolean(e.shiftKey) !== parsed.shift
+    ) {
+      return false;
+    }
+    return (
+      e.code === parsed.code ||
+      (typeof e.key === 'string' && e.key.toUpperCase() === parsed.key)
+    );
+  }
+
+  /**
+   * Warn if a shortcut collides with common browser or OS hotkeys.
+   * @param {string} shortcutStr
+   * @returns {string|null}
+   */
+  function getShortcutConflictWarning(shortcutStr) {
+    const parsed = parseShortcut(shortcutStr);
+    if (!parsed) return null;
+    const reason = SHORTCUT_CONFLICTS[parsed.label];
+    if (!reason) return null;
+    return `Puede chocar con "${reason}" (${parsed.label}).`;
+  }
 
   const MIME_TO_EXT = {
     'image/png': 'png',
@@ -264,8 +481,58 @@
     return bytes;
   }
 
+  /**
+   * Build OS-specific installation labels and commands for the extension popup.
+   * @param {string} os - 'win', 'mac', or 'linux'
+   * @param {string} extensionId
+   * @returns {{os: string, osLabel: string, title: string, buttonLabel: string, installCommand: string, hintText: string, copiedFeedback: string}}
+   */
+  function getPlatformInstallInfo(os, extensionId) {
+    const cleanId = typeof extensionId === 'string' ? extensionId.trim() : '';
+    const normOs = os === 'mac' || os === 'linux' ? os : 'win';
+    if (normOs === 'mac') {
+      return {
+        os: 'mac',
+        osLabel: 'macOS',
+        title: 'Asistente nativo de macOS',
+        buttonLabel: 'Copiar comando Terminal',
+        installCommand: `bash ./native-host/macos/install-macos.sh "${cleanId}"`,
+        hintText: 'Ejecuta install-macos.sh dentro de la carpeta del proyecto en Terminal y pulsa Reprobar.',
+        copiedFeedback: 'Comando copiado. Ejecútalo dentro de la carpeta del proyecto en Terminal.'
+      };
+    }
+    if (normOs === 'linux') {
+      return {
+        os: 'linux',
+        osLabel: 'Linux',
+        title: 'Asistente nativo de Linux',
+        buttonLabel: 'Copiar comando Terminal',
+        installCommand: `bash ./native-host/linux/install-linux.sh "${cleanId}"`,
+        hintText: 'Ejecuta install-linux.sh dentro de la carpeta del proyecto en Terminal y pulsa Reprobar.',
+        copiedFeedback: 'Comando copiado. Ejecútalo dentro de la carpeta del proyecto en Terminal.'
+      };
+    }
+    return {
+      os: 'win',
+      osLabel: 'Windows',
+      title: 'Asistente nativo de Windows',
+      buttonLabel: 'Copiar comando PowerShell',
+      installCommand: `powershell -ExecutionPolicy Bypass -File ".\\native-host\\install-helper.ps1" -ExtensionId "${cleanId}"`,
+      hintText: 'Ejecuta install.bat en la carpeta del proyecto o pega el comando en PowerShell y pulsa Reprobar.',
+      copiedFeedback: 'Comando copiado. Ejecútalo dentro de la carpeta del proyecto en PowerShell.'
+    };
+  }
+
   return {
     DEFAULT_SETTINGS,
+    normalizeBgMode,
+    normalizeEnhanceMode,
+    normalizeThemeMode,
+    parseShortcut,
+    formatShortcutFromEvent,
+    matchesShortcutEvent,
+    getShortcutConflictWarning,
+    getPlatformInstallInfo,
     extractBackgroundImageUrls,
     detectImageTypeFromBytes,
     mimeToExt,
