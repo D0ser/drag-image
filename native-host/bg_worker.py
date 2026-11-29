@@ -31,10 +31,12 @@ def emit(obj):
 
 if "--check" in sys.argv[1:]:
     try:
-        import numpy as np  # noqa: F401
-        import onnxruntime as ort  # noqa: F401
-        from PIL import Image, ImageFilter, ImageOps  # noqa: F401
-        from rembg import new_session, remove  # noqa: F401
+        import importlib.util
+        required = ("numpy", "onnxruntime", "PIL", "rembg", "scipy")
+        missing = [m for m in required if importlib.util.find_spec(m) is None]
+        if missing:
+            emit({"ok": False, "missing": missing})
+            sys.exit(1)
         emit({"ok": True})
         sys.exit(0)
     except Exception as exc:
@@ -805,5 +807,26 @@ def run_worker():
             emit({"event": "done", "id": job_id, "ok": False, "error": str(exc)})
 
 
+def warmup_models():
+    ok = True
+    try:
+        new_session(MODELO)
+    except Exception as exc:
+        ok = False
+        emit({"event": "warmup", "component": "rembg", "ok": False, "error": str(exc)})
+    try:
+        upscayl_ok = ensure_upscayl_ready("warmup")
+        if not upscayl_ok:
+            ok = False
+    except Exception as exc:
+        ok = False
+        emit({"event": "warmup", "component": "upscayl", "ok": False, "error": str(exc)})
+    emit({"event": "warmup_done", "ok": ok})
+    sys.exit(0 if ok else 1)
+
+
 if __name__ == "__main__":
-    run_worker()
+    if "--warmup" in sys.argv[1:]:
+        warmup_models()
+    else:
+        run_worker()

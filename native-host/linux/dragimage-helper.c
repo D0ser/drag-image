@@ -158,12 +158,78 @@ static char *find_python_executable(void) {
     if (env_py && *env_py && g_file_test(env_py, G_FILE_TEST_IS_EXECUTABLE)) {
         return g_strdup(env_py);
     }
+    const char *home = g_get_home_dir();
+    if (home && *home) {
+        char *venv_py = g_build_filename(home, ".dragimage", "venv", "bin", "python3", NULL);
+        if (g_file_test(venv_py, G_FILE_TEST_IS_EXECUTABLE)) {
+            return venv_py;
+        }
+        g_free(venv_py);
+    }
     char *found = g_find_program_in_path("python3");
     if (found) return found;
     if (g_file_test("/usr/bin/python3", G_FILE_TEST_IS_EXECUTABLE)) {
         return g_strdup("/usr/bin/python3");
     }
     return NULL;
+}
+
+static char *find_installer_script(void) {
+    char exe_buf[4096];
+    ssize_t n = readlink("/proc/self/exe", exe_buf, sizeof(exe_buf) - 1);
+    if (n > 0) {
+        exe_buf[n] = '\0';
+        char *dir = g_path_get_dirname(exe_buf);
+        char *same = g_build_filename(dir, "install-linux.sh", NULL);
+        g_free(dir);
+        if (g_file_test(same, G_FILE_TEST_EXISTS)) {
+            return same;
+        }
+        g_free(same);
+    }
+    return NULL;
+}
+
+static int g_cached_deps_ready = 0;
+static gint64 g_last_ai_check_us = 0;
+static char g_cached_py_path[4096] = {0};
+
+static void check_ai_readiness(int force_refresh, int *py_ok_out, int *deps_ok_out) {
+    char *py = find_python_executable();
+    char *script = find_bg_worker_script();
+    int py_ok = (py != NULL);
+    if (!py || !script) {
+        if (py_ok_out) *py_ok_out = py_ok;
+        if (deps_ok_out) *deps_ok_out = 0;
+        g_free(py);
+        g_free(script);
+        return;
+    }
+
+    gint64 now = g_get_monotonic_time();
+    if (!force_refresh && g_strcmp0(g_cached_py_path, py) == 0 &&
+        (g_cached_deps_ready || (now - g_last_ai_check_us) < 15000000)) {
+        if (py_ok_out) *py_ok_out = 1;
+        if (deps_ok_out) *deps_ok_out = g_cached_deps_ready;
+        g_free(py);
+        g_free(script);
+        return;
+    }
+
+    char *argv[] = { py, script, "--check", NULL };
+    int exit_status = -1;
+    int ok = 0;
+    if (g_spawn_sync(NULL, argv, NULL, G_SPAWN_DEFAULT, NULL, NULL, NULL, NULL, &exit_status, NULL)) {
+        ok = (exit_status == 0) ? 1 : 0;
+    }
+    g_snprintf(g_cached_py_path, sizeof(g_cached_py_path), "%s", py);
+    g_cached_deps_ready = ok;
+    g_last_ai_check_us = g_get_monotonic_time();
+
+    if (py_ok_out) *py_ok_out = 1;
+    if (deps_ok_out) *deps_ok_out = ok;
+    g_free(py);
+    g_free(script);
 }
 
 static char *find_bg_worker_script(void) {
@@ -191,12 +257,10 @@ static char *find_bg_worker_script(void) {
 }
 
 static int is_bg_available(void) {
-    char *py = find_python_executable();
-    char *script = find_bg_worker_script();
-    int ok = (py != NULL && script != NULL);
-    g_free(py);
-    g_free(script);
-    return ok;
+    int py_ok = 0;
+    int deps_ok = 0;
+    check_ai_readiness(0, &py_ok, &deps_ok);
+    return deps_ok;
 }
 
 static char *sanitize_filename(const char *raw) {
@@ -1185,6 +1249,9 @@ static void *stdio_reader_loop(void *arg) {
         const char *msg_type = json_object_has_member(msg, "type") ? json_object_get_string_member(msg, "type") : "";
 
         if (g_strcmp0(msg_type, "PING") == 0) {
+            int force = json_object_has_member(msg, "forceCheck") && json_object_get_boolean_member(msg, "forceCheck");
+            int py_ok = 0, deps_ok = 0;
+            check_ai_readiness(force ? 1 : 0, &py_ok, &deps_ok);
             JsonBuilder *b = json_builder_new();
             json_builder_begin_object(b);
             json_builder_set_member_name(b, "ok"); json_builder_add_boolean_value(b, TRUE);
@@ -1194,7 +1261,44 @@ static void *stdio_reader_loop(void *arg) {
             json_builder_set_member_name(b, "platform"); json_builder_add_string_value(b, "linux");
             json_builder_set_member_name(b, "bgMode"); json_builder_add_string_value(b, g_current_bg_mode);
             json_builder_set_member_name(b, "enhanceMode"); json_builder_add_string_value(b, g_current_enhance_mode);
-            json_builder_set_member_name(b, "bgAvailable"); json_builder_add_boolean_value(b, is_bg_available());
+            json_builder_set_member_name(b, "pythonInstalled"); json_builder_add_boolean_value(b, py_ok ? TRUE : FALSE);
+            json_builder_set_member_name(b, "bgAvailable"); json_builder_add_boolean_value(b, deps_ok ? TRUE : FALSE);
+            json_builder_end_object(b);
+            send_json_builder(b);
+            g_object_unref(b);
+        } else if (g_strcmp0(msg_type, "INSTALL_AI_DEPS") == 0) {
+            g_cached_deps_ready = 0;
+            g_last_ai_check_us = 0;
+            char *installer = find_installer_script();
+            int launched = 0;
+            if (installer) {
+                const char *terms[] = { "x-terminal-emulator", "gnome-terminal", "konsole", "xfce4-terminal", "xterm", NULL };
+                char *cmd = g_strdup_printf("bash '%s' --ai-only; echo; read -r -p 'Presiona Enter para cerrar...' _", installer);
+                for (int i = 0; terms[i] != NULL; i++) {
+                    char *term = g_find_program_in_path(terms[i]);
+                    if (term) {
+                        const char *flag = (g_strcmp0(terms[i], "gnome-terminal") == 0) ? "--" : "-e";
+                        char *targv[] = { term, (char *)flag, "bash", "-c", cmd, NULL };
+                        if (g_spawn_async(NULL, targv, NULL, G_SPAWN_DEFAULT, NULL, NULL, NULL, NULL)) {
+                            launched = 1;
+                            g_free(term);
+                            break;
+                        }
+                        g_free(term);
+                    }
+                }
+                g_free(cmd);
+                g_free(installer);
+            }
+            JsonBuilder *b = json_builder_new();
+            json_builder_begin_object(b);
+            json_builder_set_member_name(b, "ok"); json_builder_add_boolean_value(b, launched ? TRUE : FALSE);
+            json_builder_set_member_name(b, "type"); json_builder_add_string_value(b, launched ? "AI_INSTALL_STARTED" : "AI_INSTALL_ERROR");
+            json_builder_set_member_name(b, "id"); json_builder_add_string_value(b, req_id);
+            if (!launched) {
+                json_builder_set_member_name(b, "error");
+                json_builder_add_string_value(b, "No se encontro terminal o install-linux.sh");
+            }
             json_builder_end_object(b);
             send_json_builder(b);
             g_object_unref(b);

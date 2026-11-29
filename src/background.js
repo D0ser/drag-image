@@ -220,13 +220,14 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
   }
 
   if (message.type === 'NATIVE_STATUS') {
-    sendNativeRequest({ type: 'PING' }, 3000)
+    sendNativeRequest({ type: 'PING', forceCheck: Boolean(message.forceCheck) }, 5000)
       .then((res) => {
         sendResponse({
           connected: Boolean(res && res.ok),
           version: res && res.version ? res.version : null,
           bgMode: res && res.bgMode ? normalizeBgMode(res.bgMode) : 'original',
           enhanceMode: res && res.enhanceMode ? normalizeEnhanceMode(res.enhanceMode) : 'off',
+          pythonInstalled: res && typeof res.pythonInstalled === 'boolean' ? res.pythonInstalled : Boolean(res && res.bgAvailable),
           bgAvailable: Boolean(res && res.bgAvailable),
           hotKeyRegistered: Boolean(res && res.hotKeyRegistered),
           shortcut: res && res.shortcut ? res.shortcut : 'Ctrl+Alt+D',
@@ -240,6 +241,19 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
           error: err && err.message ? err.message : String(err)
         });
       });
+    return true;
+  }
+
+  if (message.type === 'INSTALL_AI_DEPS') {
+    sendNativeRequest({ type: 'INSTALL_AI_DEPS' }, 5000)
+      .then((res) => sendResponse(res || { ok: true }))
+      .catch((err) =>
+        sendResponse({
+          ok: false,
+          nativeUnavailable: true,
+          error: err && err.message ? err.message : String(err)
+        })
+      );
     return true;
   }
 

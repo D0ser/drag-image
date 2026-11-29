@@ -34,7 +34,7 @@ jobs:
         run: |
           New-Item -ItemType Directory -Force -Path dist\win | Out-Null
           Copy-Item install.bat dist\win\
-          Copy-Item native-host\DragImageHelper.exe, native-host\bg_worker.py, native-host\install-helper.ps1, native-host\uninstall-helper.ps1 dist\win\
+          Copy-Item native-host\DragImageHelper.exe, native-host\bg_worker.py, native-host\requirements.txt, native-host\install-helper.ps1, native-host\uninstall-helper.ps1 dist\win\
           Compress-Archive -Path dist\win\* -DestinationPath dist\dragimage-helper-windows-x64.zip -Force
 
       - uses: actions/upload-artifact@v4
@@ -66,7 +66,7 @@ jobs:
       - name: Package macOS native helper bundle
         run: |
           mkdir -p dist/macos
-          cp native-host/macos/DragImageHelper native-host/macos/install-macos.sh native-host/macos/uninstall-macos.sh native-host/bg_worker.py dist/macos/
+          cp native-host/macos/DragImageHelper native-host/macos/install-macos.sh native-host/macos/uninstall-macos.sh native-host/bg_worker.py native-host/requirements.txt dist/macos/
           (cd dist/macos && zip -r ../dragimage-helper-macos.zip .)
 
       - uses: actions/upload-artifact@v4
@@ -103,7 +103,7 @@ jobs:
       - name: Package Linux native helper bundle
         run: |
           mkdir -p dist/linux
-          cp native-host/linux/dragimage-helper native-host/linux/install-linux.sh native-host/linux/uninstall-linux.sh native-host/bg_worker.py dist/linux/
+          cp native-host/linux/dragimage-helper native-host/linux/install-linux.sh native-host/linux/uninstall-linux.sh native-host/bg_worker.py native-host/requirements.txt dist/linux/
           (cd dist/linux && zip -r ../dragimage-helper-linux-x64.zip .)
 
       - uses: actions/upload-artifact@v4

@@ -364,6 +364,16 @@ namespace DragImageHelper
                 return envPy;
             }
 
+            string userProfile = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
+            if (!string.IsNullOrEmpty(userProfile))
+            {
+                string venvPy = Path.Combine(userProfile, ".dragimage\\venv\\Scripts\\python.exe");
+                if (File.Exists(venvPy))
+                {
+                    return venvPy;
+                }
+            }
+
             string localApp = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
             if (!string.IsNullOrEmpty(localApp))
             {
@@ -443,14 +453,89 @@ namespace DragImageHelper
             return null;
         }
 
-        internal static bool IsBgAvailable()
+        private static readonly object AiCheckLock = new object();
+        private static string _cachedPyPath;
+        private static bool _cachedDepsReady;
+        private static DateTime _lastAiCheckUtc = DateTime.MinValue;
+
+        internal static void InvalidateAiCache()
+        {
+            lock (AiCheckLock)
+            {
+                _cachedPyPath = null;
+                _cachedDepsReady = false;
+                _lastAiCheckUtc = DateTime.MinValue;
+            }
+        }
+
+        internal static void CheckAiReadiness(bool forceRefresh, out bool pythonInstalled, out bool depsReady)
         {
             string py = FindPythonExecutable();
-            if (string.IsNullOrEmpty(py))
+            string script = GetBgWorkerScriptPath();
+            pythonInstalled = !string.IsNullOrEmpty(py);
+            if (!pythonInstalled || !File.Exists(script))
             {
-                return false;
+                depsReady = false;
+                return;
             }
-            return File.Exists(GetBgWorkerScriptPath());
+
+            lock (AiCheckLock)
+            {
+                if (!forceRefresh && string.Equals(_cachedPyPath, py, StringComparison.OrdinalIgnoreCase))
+                {
+                    if (_cachedDepsReady || (DateTime.UtcNow - _lastAiCheckUtc).TotalSeconds < 15.0)
+                    {
+                        depsReady = _cachedDepsReady;
+                        return;
+                    }
+                }
+            }
+
+            bool ok = false;
+            try
+            {
+                ProcessStartInfo psi = new ProcessStartInfo();
+                psi.FileName = py;
+                psi.Arguments = "\"" + script + "\" --check";
+                psi.UseShellExecute = false;
+                psi.CreateNoWindow = true;
+                psi.RedirectStandardOutput = true;
+                psi.RedirectStandardError = true;
+                using (Process p = Process.Start(psi))
+                {
+                    if (p != null)
+                    {
+                        p.BeginOutputReadLine();
+                        p.BeginErrorReadLine();
+                        p.WaitForExit(3000);
+                        ok = p.HasExited && p.ExitCode == 0;
+                        if (!p.HasExited)
+                        {
+                            try { p.Kill(); } catch (Exception) { }
+                        }
+                    }
+                }
+            }
+            catch (Exception)
+            {
+                ok = false;
+            }
+
+            lock (AiCheckLock)
+            {
+                _cachedPyPath = py;
+                _cachedDepsReady = ok;
+                _lastAiCheckUtc = DateTime.UtcNow;
+            }
+            depsReady = ok;
+        }
+
+        internal static bool IsBgAvailable()
+        {
+            bool pyOk;
+            bool depsOk;
+            CheckAiReadiness(false, out pyOk, out depsOk);
+            return depsOk;
         }
 
         private sealed class BgJob
@@ -834,6 +919,10 @@ namespace DragImageHelper
 
                 if (msgType == "PING")
                 {
+                    bool pyOk;
+                    bool depsOk;
+                    bool force = GetBool(msg, "forceCheck", false);
+                    CheckAiReadiness(force, out pyOk, out depsOk);
                     Dictionary<string, object> pong = new Dictionary<string, object>();
                     pong["ok"] = true;
                     pong["type"] = "PONG";
@@ -841,12 +930,54 @@ namespace DragImageHelper
                     pong["version"] = "2.0.0";
                     pong["bgMode"] = CurrentBgMode;
                     pong["enhanceMode"] = CurrentEnhanceMode;
-                    pong["bgAvailable"] = IsBgAvailable();
+                    pong["pythonInstalled"] = pyOk;
+                    pong["bgAvailable"] = depsOk;
                     pong["hotKeyRegistered"] = (Shelf != null && Shelf.HotKeyRegistered);
                     pong["shortcut"] = CurrentShortcut;
                     pong["themeMode"] = CurrentThemeMode;
                     pong["effectiveTheme"] = IsLightTheme ? "light" : "dark";
                     SendResponse(pong);
+                    return;
+                }
+
+                if (msgType == "INSTALL_AI_DEPS")
+                {
+                    InvalidateAiCache();
+                    string scriptPath = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "install-helper.ps1");
+                    if (!File.Exists(scriptPath))
+                    {
+                        Dictionary<string, object> miss = new Dictionary<string, object>();
+                        miss["ok"] = false;
+                        miss["type"] = "AI_INSTALL_ERROR";
+                        miss["id"] = reqId;
+                        miss["error"] = "No se encontro install-helper.ps1";
+                        SendResponse(miss);
+                        return;
+                    }
+                    try
+                    {
+                        ProcessStartInfo psi = new ProcessStartInfo();
+                        psi.FileName = "powershell.exe";
+                        psi.Arguments = "-NoProfile -ExecutionPolicy Bypass -File \"" + scriptPath + "\" -AiOnly";
+                        psi.WorkingDirectory = AppDomain.CurrentDomain.BaseDirectory;
+                        psi.UseShellExecute = true;
+                        Process.Start(psi);
+
+                        Dictionary<string, object> started = new Dictionary<string, object>();
+                        started["ok"] = true;
+                        started["type"] = "AI_INSTALL_STARTED";
+                        started["id"] = reqId;
+                        SendResponse(started);
+                    }
+                    catch (Exception ex)
+                    {
+                        Dictionary<string, object> fail = new Dictionary<string, object>();
+                        fail["ok"] = false;
+                        fail["type"] = "AI_INSTALL_ERROR";
+                        fail["id"] = reqId;
+                        fail["error"] = ex.Message;
+                        SendResponse(fail);
+                    }
                     return;
                 }
 

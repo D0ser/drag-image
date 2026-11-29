@@ -108,6 +108,10 @@ private func findPythonExecutable() -> String? {
     if let envPy = ProcessInfo.processInfo.environment["DRAGIMAGE_PYTHON"], !envPy.isEmpty, fm.isExecutableFile(atPath: envPy) {
         return envPy
     }
+    let venvPy = (NSHomeDirectory() as NSString).appendingPathComponent(".dragimage/venv/bin/python3")
+    if fm.isExecutableFile(atPath: venvPy) {
+        return venvPy
+    }
     for candidate in ["/opt/homebrew/bin/python3", "/usr/local/bin/python3", "/usr/bin/python3"] {
         if fm.isExecutableFile(atPath: candidate) {
             return candidate
@@ -124,8 +128,51 @@ private func findPythonExecutable() -> String? {
     return nil
 }
 
+private var aiCacheLock = NSLock()
+private var cachedPyPath: String?
+private var cachedDepsReady: Bool = false
+private var lastAiCheckAt: Date = Date.distantPast
+
+private func checkAiReadiness(forceRefresh: Bool = false) -> (pythonInstalled: Bool, bgAvailable: Bool) {
+    guard let py = findPythonExecutable() else {
+        return (false, false)
+    }
+    guard let script = findBgWorkerScript() else {
+        return (true, false)
+    }
+
+    aiCacheLock.lock()
+    if !forceRefresh && cachedPyPath == py && (cachedDepsReady || Date().timeIntervalSince(lastAiCheckAt) < 15.0) {
+        let ready = cachedDepsReady
+        aiCacheLock.unlock()
+        return (true, ready)
+    }
+    aiCacheLock.unlock()
+
+    let p = Process()
+    p.executableURL = URL(fileURLWithPath: py)
+    p.arguments = [script, "--check"]
+    p.standardOutput = Pipe()
+    p.standardError = Pipe()
+    var ok = false
+    do {
+        try p.run()
+        p.waitUntilExit()
+        ok = (p.terminationStatus == 0)
+    } catch {
+        ok = false
+    }
+
+    aiCacheLock.lock()
+    cachedPyPath = py
+    cachedDepsReady = ok
+    lastAiCheckAt = Date()
+    aiCacheLock.unlock()
+    return (true, ok)
+}
+
 private func isBgAvailable() -> Bool {
-    return findPythonExecutable() != nil && findBgWorkerScript() != nil
+    return checkAiReadiness().bgAvailable
 }
 
 // MARK: - Persistent Python AI Worker Manager
@@ -1013,6 +1060,7 @@ private func startStdioLoop(controller: ShelfController) {
 
             switch msgType {
             case "PING":
+                let readiness = checkAiReadiness(forceRefresh: (msg["forceCheck"] as? Bool) ?? false)
                 sendNativeMessage([
                     "ok": true,
                     "type": "PONG",
@@ -1021,8 +1069,26 @@ private func startStdioLoop(controller: ShelfController) {
                     "platform": "macos",
                     "bgMode": controller.currentBgMode,
                     "enhanceMode": controller.currentEnhanceMode,
-                    "bgAvailable": isBgAvailable()
+                    "pythonInstalled": readiness.pythonInstalled,
+                    "bgAvailable": readiness.bgAvailable
                 ])
+
+            case "INSTALL_AI_DEPS":
+                aiCacheLock.lock()
+                cachedDepsReady = false
+                lastAiCheckAt = Date.distantPast
+                aiCacheLock.unlock()
+                let exeDir = URL(fileURLWithPath: CommandLine.arguments[0]).resolvingSymlinksInPath().deletingLastPathComponent()
+                let installer = exeDir.appendingPathComponent("install-macos.sh").path
+                if FileManager.default.fileExists(atPath: installer) {
+                    let osa = Process()
+                    osa.executableURL = URL(fileURLWithPath: "/usr/bin/osascript")
+                    osa.arguments = ["-e", "tell application \"Terminal\" to activate", "-e", "tell application \"Terminal\" to do script \"bash '\(installer)' --ai-only\""]
+                    try? osa.run()
+                    sendNativeMessage(["ok": true, "type": "AI_INSTALL_STARTED", "id": reqId])
+                } else {
+                    sendNativeMessage(["ok": false, "type": "AI_INSTALL_ERROR", "id": reqId, "error": "No se encontro install-macos.sh"])
+                }
 
             case "SET_BG_MODE":
                 let mode = normalizeBgMode(msg["bgMode"] as? String)

@@ -29,6 +29,9 @@
   const nativePill = document.getElementById('native-pill');
   const nativeConnectedActions = document.getElementById('native-connected-actions');
   const btnOpenShelf = document.getElementById('btn-open-shelf');
+  const aiSetupBox = document.getElementById('ai-setup-box');
+  const aiSetupText = document.getElementById('ai-setup-text');
+  const btnInstallAi = document.getElementById('btn-install-ai');
   const btnRecordShortcut = document.getElementById('btn-record-shortcut');
   const btnResetShortcut = document.getElementById('btn-reset-shortcut');
   const shortcutHintEl = document.getElementById('shortcut-hint');
@@ -41,7 +44,10 @@
 
   let currentSettings = { ...DEFAULT_SETTINGS };
   let activeHost = null;
+  let nativeConnected = false;
+  let pythonInstalled = true;
   let bgAvailable = true;
+  let aiInstallLaunched = false;
   let currentOs = 'win';
   let recordingShortcut = false;
   let osHotKeyConflict = false;
@@ -124,10 +130,30 @@
     renderShortcutState();
 
     if (!bgAvailable && (activeBgMode !== 'original' || activeEnhanceMode !== 'off')) {
-      bgModeHint.textContent = 'No se detectó Python/ONNX; el estante usará la imagen original.';
+      bgModeHint.textContent = pythonInstalled
+        ? 'Faltan librerías IA; instala con el botón inferior o usará Original.'
+        : 'No se detectó Python; instala Python + IA con el botón inferior.';
       bgModeHint.classList.remove('hidden');
     } else {
       bgModeHint.classList.add('hidden');
+    }
+
+    if (aiSetupBox && btnInstallAi && aiSetupText) {
+      const needAiSetup = nativeConnected && (!pythonInstalled || !bgAvailable);
+      aiSetupBox.classList.toggle('hidden', !needAiSetup);
+      if (needAiSetup) {
+        if (aiInstallLaunched) {
+          aiSetupText.textContent = 'Se abrió el instalador automático. Completa los pasos y luego comprueba.';
+          btnInstallAi.textContent = 'Comprobar instalación IA';
+        } else if (!pythonInstalled) {
+          const info = getPlatformInstallInfo(currentOs, chrome.runtime.id);
+          aiSetupText.textContent = `No se detectó Python en ${info.osLabel}. Instálalo con todos los módulos IA en 1 clic.`;
+          btnInstallAi.textContent = `Instalar Python (${info.osLabel}) + IA`;
+        } else {
+          aiSetupText.textContent = 'Python detectado, pero faltan librerías IA (rembg / ONNX / modelos).';
+          btnInstallAi.textContent = 'Instalar librerías IA (1 clic)';
+        }
+      }
     }
 
     controlsEl.classList.toggle('disabled', !currentSettings.enabled);
@@ -145,13 +171,16 @@
     }
   }
 
-  function checkNativeStatus() {
+  function checkNativeStatus(forceCheck = false) {
     nativePill.textContent = 'Comprobando';
     nativePill.className = 'status-pill checking';
 
-    chrome.runtime.sendMessage({ type: 'NATIVE_STATUS' }, (res) => {
+    chrome.runtime.sendMessage({ type: 'NATIVE_STATUS', forceCheck }, (res) => {
       if (chrome.runtime.lastError || !res || !res.connected) {
+        nativeConnected = false;
+        pythonInstalled = true;
         bgAvailable = true;
+        aiInstallLaunched = false;
         nativePill.textContent = 'Sin vincular';
         nativePill.className = 'status-pill disconnected';
         extIdEl.textContent = chrome.runtime.id;
@@ -161,7 +190,12 @@
         return;
       }
 
+      nativeConnected = true;
+      pythonInstalled = res.pythonInstalled !== false;
       bgAvailable = res.bgAvailable !== false;
+      if (pythonInstalled && bgAvailable) {
+        aiInstallLaunched = false;
+      }
       osHotKeyConflict = res.hotKeyRegistered === false;
       nativePill.textContent = 'Conectado';
       nativePill.className = 'status-pill connected';
@@ -345,7 +379,7 @@
   });
 
   btnRecheckNative.addEventListener('click', () => {
-    checkNativeStatus();
+    checkNativeStatus(true);
   });
 
   btnOpenShelf.addEventListener('click', () => {
@@ -353,6 +387,26 @@
       void chrome.runtime.lastError;
     });
   });
+
+  if (btnInstallAi) {
+    btnInstallAi.addEventListener('click', () => {
+      if (aiInstallLaunched) {
+        checkNativeStatus(true);
+        return;
+      }
+      btnInstallAi.disabled = true;
+      chrome.runtime.sendMessage({ type: 'INSTALL_AI_DEPS' }, (res) => {
+        btnInstallAi.disabled = false;
+        if (chrome.runtime.lastError || !res || !res.ok) {
+          aiSetupText.textContent =
+            (res && res.error) || 'No se pudo abrir el instalador automático. Ejecuta install.bat en la carpeta del proyecto.';
+          return;
+        }
+        aiInstallLaunched = true;
+        render();
+      });
+    });
+  }
 
   if (chrome.runtime && typeof chrome.runtime.getPlatformInfo === 'function') {
     chrome.runtime.getPlatformInfo((plat) => {
