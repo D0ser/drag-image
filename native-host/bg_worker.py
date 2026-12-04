@@ -707,12 +707,23 @@ def save_atomic_png(resultado: Image.Image, output_path: str, dpi=(MIN_OUTPUT_DP
     os.replace(tmp_path, output_path)
 
 
+SVG_MAX_SIDE = 1024
+
+
 def save_svg(img: Image.Image, svg_path: str):
     if vtracer is None:
         raise RuntimeError("Vectorizador SVG no disponible (vtracer)")
     rgba = img.convert("RGBA")
+    ow, oh = rgba.size
+    # vectorizar a <=1024 px de lado largo (3000x2000 tarda ~52 s); el SVG se muestra al tamano original
+    scale = min(1.0, SVG_MAX_SIDE / max(ow, oh))
+    if scale < 1.0:
+        rgba = rgba.resize((max(1, round(ow * scale)), max(1, round(oh * scale))), Image.LANCZOS)
     cfg = vtracer.Config(mode="spline", filter_speckle=4)
     svg = vtracer.convert_pixels(rgba.tobytes(), rgba.width, rgba.height, cfg)
+    svg = re.sub(r'(<svg\b[^>]*?) width="\d+" height="\d+"',
+                 lambda m: f'{m.group(1)} width="{ow}" height="{oh}" viewBox="0 0 {rgba.width} {rgba.height}"',
+                 svg, count=1)
     tmp_path = svg_path + ".tmp"
     with open(tmp_path, "w", encoding="utf-8") as f:
         f.write(svg)

@@ -1,4 +1,5 @@
 import os
+import re
 import sys
 import tempfile
 import unittest
@@ -162,6 +163,24 @@ class SaveSvgTest(unittest.TestCase):
             self.assertTrue(txt.lstrip().startswith(("<?xml", "<svg")))
             self.assertIn("<path", txt)
             self.assertEqual(os.listdir(d), ["a.svg"])
+
+    def _root(self, size):
+        with tempfile.TemporaryDirectory() as d:
+            p = os.path.join(d, "a.svg")
+            img = Image.new("RGBA", size, (0, 0, 255, 255))
+            img.paste((255, 0, 0, 255), (size[0] // 4, size[1] // 4, size[0] // 2, size[1] // 2))
+            bw.save_svg(img, p)
+            return re.search(r"<svg\b[^>]*>", open(p, encoding="utf-8").read()).group(0)
+
+    def test_large_image_downscaled_keeps_original_size(self):
+        root = self._root((3000, 2000))
+        self.assertIn('width="3000" height="2000"', root)
+        self.assertIn('viewBox="0 0 1024 683"', root)
+
+    def test_small_image_not_upscaled(self):
+        root = self._root((32, 32))
+        self.assertIn('width="32" height="32"', root)
+        self.assertIn('viewBox="0 0 32 32"', root)
 
     def test_missing_vtracer(self):
         with mock.patch.object(bw, "vtracer", None):
