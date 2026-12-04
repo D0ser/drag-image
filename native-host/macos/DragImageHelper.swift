@@ -1,6 +1,7 @@
 import Foundation
 import AppKit
 import Carbon.HIToolbox
+import ImageIO
 
 // MARK: - Protocol & Mode Helpers
 
@@ -654,6 +655,181 @@ private final class DropContainerView: NSView {
     }
 }
 
+// MARK: - Watermark region editor
+
+/// r and viewImageRect use a top-left origin (the editor view is flipped, so AppKit's Y-up never reaches here).
+/// Returns [x,y,w,h] in original oriented pixels, clipped to the image; [0,0,0,0] if nothing is left.
+private func viewRectToImageRect(_ r: CGRect, viewImageRect: CGRect, originalSize: CGSize) -> [Int] {
+    let c = r.standardized.intersection(viewImageRect)
+    if c.isNull || c.isEmpty || viewImageRect.width <= 0 || viewImageRect.height <= 0 { return [0, 0, 0, 0] }
+    let sx = originalSize.width / viewImageRect.width
+    let sy = originalSize.height / viewImageRect.height
+    let x0 = Int(((c.minX - viewImageRect.minX) * sx).rounded())
+    let y0 = Int(((c.minY - viewImageRect.minY) * sy).rounded())
+    let x1 = Int(((c.maxX - viewImageRect.minX) * sx).rounded())
+    let y1 = Int(((c.maxY - viewImageRect.minY) * sy).rounded())
+    return [x0, y0, x1 - x0, y1 - y0]
+}
+
+/// Pixel size after EXIF orientation (what the worker sees after exif_transpose).
+private func orientedPixelSize(_ path: String) -> CGSize? {
+    guard let src = CGImageSourceCreateWithURL(URL(fileURLWithPath: path) as CFURL, nil),
+          let props = CGImageSourceCopyPropertiesAtIndex(src, 0, nil) as? [CFString: Any],
+          let w = props[kCGImagePropertyPixelWidth] as? Int,
+          let h = props[kCGImagePropertyPixelHeight] as? Int, w > 0, h > 0 else { return nil }
+    let o = props[kCGImagePropertyOrientation] as? Int ?? 1
+    return (5...8).contains(o) ? CGSize(width: h, height: w) : CGSize(width: w, height: h)
+}
+
+private final class WatermarkCanvasView: NSView {
+    let image: NSImage
+    let originalSize: CGSize
+    let existing: [[Int]]
+    var newRects: [CGRect] = []
+    private var dragStart: NSPoint?
+    private var dragRect: CGRect?
+
+    init(frame: NSRect, image: NSImage, originalSize: CGSize, existing: [[Int]]) {
+        self.image = image
+        self.originalSize = originalSize
+        self.existing = existing
+        super.init(frame: frame)
+    }
+
+    required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
+
+    override var isFlipped: Bool { true }
+    override var mouseDownCanMoveWindow: Bool { false }
+
+    var imageRect: CGRect {
+        let s = image.size
+        guard s.width > 0, s.height > 0 else { return .zero }
+        let k = min(bounds.width / s.width, bounds.height / s.height)
+        let w = s.width * k, h = s.height * k
+        return CGRect(x: (bounds.width - w) / 2, y: (bounds.height - h) / 2, width: w, height: h)
+    }
+
+    override func draw(_ dirtyRect: NSRect) {
+        let ir = imageRect
+        image.draw(in: ir, from: .zero, operation: .sourceOver, fraction: 1, respectFlipped: true, hints: nil)
+        var rects = existing.compactMap { r -> CGRect? in
+            guard r.count == 4, originalSize.width > 0, originalSize.height > 0 else { return nil }
+            let kx = ir.width / originalSize.width, ky = ir.height / originalSize.height
+            return CGRect(x: ir.minX + CGFloat(r[0]) * kx, y: ir.minY + CGFloat(r[1]) * ky, width: CGFloat(r[2]) * kx, height: CGFloat(r[3]) * ky)
+        }
+        rects += newRects
+        if let d = dragRect { rects.append(d) }
+        for r in rects {
+            NSColor.systemRed.withAlphaComponent(0.35).setFill()
+            r.fill()
+            NSColor.systemRed.withAlphaComponent(0.9).setStroke()
+            let p = NSBezierPath(rect: r.insetBy(dx: 0.5, dy: 0.5))
+            p.lineWidth = 1
+            p.stroke()
+        }
+    }
+
+    override func mouseDown(with event: NSEvent) {
+        dragStart = convert(event.locationInWindow, from: nil)
+        dragRect = nil
+    }
+
+    override func mouseDragged(with event: NSEvent) {
+        guard let s = dragStart else { return }
+        let p = convert(event.locationInWindow, from: nil)
+        let r = CGRect(x: min(s.x, p.x), y: min(s.y, p.y), width: abs(p.x - s.x), height: abs(p.y - s.y)).intersection(imageRect)
+        dragRect = r.isNull ? nil : r
+        needsDisplay = true
+    }
+
+    override func mouseUp(with event: NSEvent) {
+        defer { dragStart = nil; dragRect = nil; needsDisplay = true }
+        if let r = dragRect, r.width >= 4, r.height >= 4 {
+            newRects.append(r)
+        } else if let s = dragStart, let i = newRects.lastIndex(where: { $0.contains(s) }) {
+            // Plain click removes a new rectangle; existing regions stay (regions only accumulate)
+            newRects.remove(at: i)
+        }
+    }
+}
+
+private final class WatermarkEditorWindow: NSWindow {
+    private let canvas: WatermarkCanvasView
+    private let onConfirm: ([[Int]]) -> Void
+
+    init?(imagePath: String, originalSize: CGSize, existing: [[Int]], onConfirm: @escaping ([[Int]]) -> Void) {
+        guard let img = NSImage(contentsOfFile: imagePath), img.size.width > 0, img.size.height > 0 else { return nil }
+        let width: CGFloat = 600
+        let height: CGFloat = 500
+        let barH: CGFloat = 48
+        canvas = WatermarkCanvasView(frame: NSRect(x: 12, y: barH, width: width - 24, height: height - barH - 30), image: img, originalSize: originalSize, existing: existing)
+        self.onConfirm = onConfirm
+        super.init(contentRect: NSRect(x: 0, y: 0, width: width, height: height),
+                   styleMask: [.titled, .closable, .fullSizeContentView],
+                   backing: .buffered, defer: false)
+        title = "Marcar marca de agua"
+        titlebarAppearsTransparent = true
+        isReleasedWhenClosed = false
+        level = .floating
+        isOpaque = false
+        backgroundColor = .clear
+
+        let glass = NSVisualEffectView(frame: NSRect(x: 0, y: 0, width: width, height: height))
+        glass.material = .hudWindow
+        glass.blendingMode = .behindWindow
+        glass.state = .active
+        glass.appearance = NSAppearance(named: .darkAqua)
+        glass.wantsLayer = true
+        glass.layer?.cornerRadius = 14
+        glass.layer?.masksToBounds = true
+        glass.layer?.borderWidth = 1
+        glass.layer?.borderColor = NSColor(white: 1.0, alpha: 0.25).cgColor
+        glass.addSubview(canvas)
+
+        let hint = NSTextField(labelWithString: "Arrastra para marcar · clic en una marca nueva para quitarla")
+        hint.frame = NSRect(x: 12, y: 16, width: 250, height: 16)
+        hint.font = NSFont.systemFont(ofSize: 10, weight: .regular)
+        hint.textColor = NSColor(white: 0.8, alpha: 1.0)
+        hint.lineBreakMode = .byTruncatingTail
+        glass.addSubview(hint)
+
+        let clearBtn = NSButton(title: "Borrar marcas", target: nil, action: #selector(onClear))
+        clearBtn.frame = NSRect(x: width - 334, y: 10, width: 116, height: 28)
+        let cancelBtn = NSButton(title: "Cancelar", target: nil, action: #selector(onCancel))
+        cancelBtn.frame = NSRect(x: width - 214, y: 10, width: 96, height: 28)
+        cancelBtn.keyEquivalent = "\u{1b}"
+        let okBtn = NSButton(title: "Aplicar", target: nil, action: #selector(onApply))
+        okBtn.frame = NSRect(x: width - 114, y: 10, width: 100, height: 28)
+        okBtn.keyEquivalent = "\r"
+        for b in [clearBtn, cancelBtn, okBtn] {
+            b.target = self
+            b.bezelStyle = .rounded
+            glass.addSubview(b)
+        }
+
+        contentView = glass
+        center()
+    }
+
+    @objc private func onClear() {
+        canvas.newRects.removeAll()
+        canvas.needsDisplay = true
+    }
+
+    @objc private func onCancel() {
+        close()
+    }
+
+    @objc private func onApply() {
+        let ir = canvas.imageRect
+        let regions = canvas.newRects
+            .map { viewRectToImageRect($0, viewImageRect: ir, originalSize: canvas.originalSize) }
+            .filter { $0[2] > 0 && $0[3] > 0 }
+        close()
+        if !regions.isEmpty { onConfirm(regions) }
+    }
+}
+
 private final class ShelfController: NSObject {
     var currentBgMode = "original"
     var currentEnhanceMode = "off"
@@ -671,6 +847,7 @@ private final class ShelfController: NSObject {
     private var emptyLabel: NSTextField?
     private var gridContainer: NSView?
     private var items: [ShelfItem] = []
+    private var wmEditor: WatermarkEditorWindow?
 
     private func ensurePanel() {
         if panel != nil { return }
@@ -993,9 +1170,9 @@ private final class ShelfController: NSObject {
             mi.state = (item.activeWatermarkMode == val) ? .on : .off
             menu.addItem(mi)
         }
-        // Region editor lands in Task 9; nil action keeps it disabled
-        let mark = NSMenuItem(title: "Marcar marca de agua…", action: nil, keyEquivalent: "")
-        mark.isEnabled = false
+        let mark = NSMenuItem(title: "Marcar marca de agua…", action: #selector(onMarkWatermark(_:)), keyEquivalent: "")
+        mark.target = self
+        mark.representedObject = item
         menu.addItem(mark)
         menu.addItem(.separator())
         let fmtChoices: [(String, String)] = [("Formato: PNG", "png"), ("Formato: SVG", "svg")]
@@ -1035,6 +1212,24 @@ private final class ShelfController: NSObject {
         }
     }
 
+    @objc private func onMarkWatermark(_ sender: NSMenuItem) {
+        guard let item = sender.representedObject as? ShelfItem else { return }
+        // previewPath is the PNG render when filePath is an SVG; NSImage can't load the SVG itself
+        guard let size = orientedPixelSize(item.originalPath),
+              let editor = WatermarkEditorWindow(imagePath: item.previewPath ?? item.filePath, originalSize: size, existing: item.regions, onConfirm: { [weak self] new in
+                  guard let self = self, !item.disposed else { return }
+                  item.regions += new
+                  self.startProcessing(item: item, bgMode: item.activeBgMode, enhanceMode: item.activeEnhanceMode, watermarkMode: item.activeWatermarkMode, outputFormat: item.activeOutputFormat)
+              }) else {
+            footerLabel?.stringValue = "No se pudo abrir la imagen para marcar"
+            return
+        }
+        wmEditor?.close()
+        wmEditor = editor
+        NSApp.activate(ignoringOtherApps: true)
+        editor.makeKeyAndOrderFront(nil)
+    }
+
     private func startProcessing(item: ShelfItem, bgMode: String, enhanceMode: String, watermarkMode: String, outputFormat: String) {
         let bg = normalizeBgMode(bgMode)
         let enh = normalizeEnhanceMode(enhanceMode)
@@ -1055,7 +1250,7 @@ private final class ShelfController: NSObject {
             return
         }
 
-        let cacheKey = "\(bg)|\(enh)|\(wm)|\(fmt)|\(regions.hashValue)"
+        let cacheKey = "\(bg)|\(enh)|\(wm)|\(fmt)|\(regions)"
         if let cached = item.cachedOutputs[cacheKey], FileManager.default.fileExists(atPath: cached) {
             item.filePath = cached
             item.previewPath = item.cachedPreviews[cacheKey]
@@ -1393,6 +1588,9 @@ enum GlobalHotKey {
     }
 }
 
+#if DEBUG
+assert(viewRectToImageRect(CGRect(x: 10, y: 10, width: 20, height: 10), viewImageRect: CGRect(x: 0, y: 0, width: 100, height: 50), originalSize: CGSize(width: 400, height: 200)) == [40, 40, 80, 40])
+#endif
 private let app = NSApplication.shared
 app.setActivationPolicy(.accessory)
 private let controller = ShelfController()
