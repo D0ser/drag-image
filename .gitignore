@@ -1,6 +1,13 @@
 # Generated native host artifacts (built per machine on install)
 native-host/DragImageHelper.exe
 native-host/com.dragimage.helper.json
+# Copies and binaries written by install-macos.sh / install-linux.sh
+native-host/macos/bg_worker.py
+native-host/macos/requirements.txt
+native-host/macos/DragImageHelper
+native-host/linux/bg_worker.py
+native-host/linux/requirements.txt
+native-host/linux/dragimage-helper
 
 # Release & packaging output
 dist/

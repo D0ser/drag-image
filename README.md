@@ -45,7 +45,10 @@ Por seguridad, Chrome no entrega archivos físicos reales (`CF_HDROP` en Windows
 | **Estante Flotante Multiplataforma** | Asistente nativo compilado por sistema operativo: **Windows** (`C# 5.0 / WinForms`, `CF_HDROP`), **macOS** (`Swift / AppKit`) y **Linux** (`C / GTK3`). Ventana siempre visible (`TopMost`) con arrastre individual o en lote (**Todos**). |
 | **IA Local de Fondo (`rembg`)** | Selector sincronizado **Original \| Blanco \| Sin fondo**. Usa `isnet-general-use` en trabajador persistente ([`bg_worker.py`](native-host/bg_worker.py)) con modo Estudio (preserva sombras suaves, gotas y tapas translúcidas) y modo Recorte para fondos complejos. |
 | **Super-Resolución IA (`Off \| 1× \| 2× \| 4×`)** | Mejora de nitidez (`1x-SuperScale_SPAN.onnx`) y escalado HD GPU Vulkan (`upscayl-ncnn` con `high-fidelity-4x` para `2×`/`4×` + fallback ONNX) optimizado para producto y tipografía, con salida PNG mínima de **`150 PPP`** para mesas de trabajo de Photoshop. |
-| **Reprocesado por tarjeta** | Clic derecho sobre cualquier tarjeta del estante para cambiar solo esa imagen entre *Original*, *Fondo blanco*, *Sin fondo* y *1× / 2× / 4×*, con caché instantánea y vista damero para transparencia. |
+| **Reprocesado por tarjeta** | Clic derecho sobre cualquier tarjeta del estante para cambiar solo esa imagen entre *Original*, *Fondo blanco*, *Sin fondo*, *1× / 2× / 4×*, *Marca de agua* y *Formato*, con caché instantánea y vista damero para transparencia. |
+| **Borrado de marcas de agua (`Off \| Auto`)** | Selector sincronizado entre el popup y el estante. En **Auto** detecta el texto con PaddleOCR y lo rellena con LaMa: borra **todo el texto detectado**, no solo las marcas de agua (máx. 8 zonas por imagen, las más grandes). Cada zona tarda **~2 s en CPU**. Si no detecta nada, el estante sugiere marcarla a mano. |
+| **Editor manual «Marcar marca de agua…»** | Clic derecho sobre una tarjeta → **Marcar marca de agua…**: dibuja rectángulos sobre la imagen y pulsa **Borrar marcas**. Las zonas se suman a las ya marcadas y siempre se borran, con o sin modo Auto. |
+| **Formato de salida (`PNG \| SVG`)** | Selector sincronizado en el popup y el estante. **SVG** vectoriza el resultado con `vtracer` (ideal para logotipos e ilustraciones planas); la miniatura del estante usa una vista previa PNG. |
 | **Atajo global personalizable** | Abre y cierra el estante con la misma combinación dentro y fuera de Chrome (**`Ctrl+Alt+D`** por defecto). Puedes grabar tu propio atajo desde el popup con detección automática de choques con Chrome o Windows. |
 | **Tema Automático / Oscuro / Claro** | Selector sincronizado entre el popup y el estante nativo: en modo **Automático** sigue en vivo el tema del sistema (`AppsUseLightTheme` en Windows y `prefers-color-scheme` en Chrome). |
 | **Desbloqueo, WebP/AVIF → PNG y Modo `Alt`** | Anula bloqueos anti-arrastre, convierte `.webp`/`.avif` a `.png` sin pérdida, atraviesa capas transparentes con `Alt` (`<img>`, `<picture>`, fondos CSS, `<svg>`, `<canvas>`, pósters de `<video>`) y permite excluir dominios. |
@@ -61,7 +64,8 @@ Por seguridad, Chrome no entrega archivos físicos reales (`CF_HDROP` en Windows
 | **Enviar al estante al instante** | `Alt + Clic` (`Option + Clic` en macOS) sobre cualquier imagen, fondo CSS, `<svg>` o `<canvas>` |
 | **Abrir estante mientras arrastras** | Agita el cursor horizontalmente mientras sostienes una imagen |
 | **Menú contextual web** | Clic derecho sobre una imagen → **Enviar al estante flotante DragImage** |
-| **Reprocesar tarjeta en el estante** | Clic derecho sobre una tarjeta → elegir fondo o escala IA (`Original`, `Blanco`, `Sin fondo`, `1×`, `2×`, `4×`) |
+| **Reprocesar tarjeta en el estante** | Clic derecho sobre una tarjeta → elegir fondo, escala IA, marca de agua o formato (`Original`, `Blanco`, `Sin fondo`, `1×`, `2×`, `4×`, `Marca de agua: Off/Auto`, `Formato: PNG/SVG`) |
+| **Borrar una marca de agua a mano** | Clic derecho sobre una tarjeta → **Marcar marca de agua…** → dibuja rectángulos → **Borrar marcas** |
 | **Arrastrar varias imágenes** | Arrastra desde el botón azul **Todos** en la barra superior del estante |
 
 ---
@@ -90,6 +94,8 @@ El popup detecta automáticamente si estás en **Windows**, **macOS** o **Linux*
   ```bash
   bash ./native-host/linux/install-linux.sh "<EXTENSION_ID>"
   ```
+
+> La primera vez que uses **Marca de agua** (Auto o el editor manual), el trabajador descarga **~210 MB** de modelos (detector de texto PaddleOCR + LaMa) en `~/.dragimage/models`; los instaladores ya intentan descargarlos al precalentar la IA.
 
 > Si ya vinculaste el asistente nativo sin Python/IA, abre el popup de **DragImage** y pulsa el botón **Instalar Python + IA (1 clic)**. El modo **Original** y el arrastre nativo funcionan incluso sin Python instalado.
 
