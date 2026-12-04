@@ -35,7 +35,7 @@ done
 is_valid_python() {
   local PY_BIN="$1"
   [[ -x "$PY_BIN" ]] || return 1
-  "$PY_BIN" -c "import sys; sys.exit(0 if sys.version_info >= (3, 10) else 1)" >/dev/null 2>&1
+  "$PY_BIN" -c "import sys; sys.exit(0 if (3, 10) <= sys.version_info[:2] <= (3, 13) else 1)" >/dev/null 2>&1
 }
 
 find_system_python() {
@@ -43,7 +43,8 @@ find_system_python() {
     echo "$VENV_PY"
     return 0
   fi
-  for CAND in /opt/homebrew/bin/python3 /usr/local/bin/python3 "$(command -v python3 2>/dev/null || true)"; do
+  # onnxruntime only ships wheels up to 3.13, so prefer versioned binaries over the default python3
+  for CAND in /opt/homebrew/bin/python3.{13,12,11,10} /usr/local/bin/python3.{13,12,11,10} /opt/homebrew/bin/python3 /usr/local/bin/python3 "$(command -v python3 2>/dev/null || true)"; do
     if [[ -n "$CAND" ]] && is_valid_python "$CAND"; then
       echo "$CAND"
       return 0
@@ -54,7 +55,7 @@ find_system_python() {
 
 install_latest_python_macos() {
   echo "" >&2
-  echo "No se detecto Python >= 3.10 en este Mac." >&2
+  echo "No se detecto Python 3.10-3.13 en este Mac (onnxruntime aun no soporta versiones mas nuevas)." >&2
   if [[ "$AUTO_YES" -eq 0 ]]; then
     read -r -p "Deseas instalar la ultima version de Python ahora? [S/n]: " ANS
     ANS_LOW="$(echo "$ANS" | tr '[:upper:]' '[:lower:]' | tr -d '[:space:]')"
@@ -65,7 +66,7 @@ install_latest_python_macos() {
 
   if command -v brew >/dev/null 2>&1; then
     echo "Instalando Python oficial via Homebrew..." >&2
-    brew install python >&2 || true
+    brew install python@3.13 >&2 || true
     if find_system_python >/dev/null; then
       find_system_python
       return 0
@@ -103,9 +104,9 @@ install_ai_dependencies() {
   local TARGET_PY="$PY_BIN"
   if [[ "$PY_BIN" != "$VENV_PY" ]]; then
     mkdir -p "$DRAG_HOME"
-    if [[ ! -x "$VENV_PY" ]]; then
+    if ! is_valid_python "$VENV_PY"; then
       echo "Creando entorno aislado de IA en $VENV_DIR..."
-      "$PY_BIN" -m venv "$VENV_DIR" || true
+      "$PY_BIN" -m venv --clear "$VENV_DIR" || true
     fi
     if is_valid_python "$VENV_PY"; then
       TARGET_PY="$VENV_PY"

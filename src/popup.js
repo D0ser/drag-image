@@ -9,6 +9,7 @@
     parseShortcut,
     formatShortcutFromEvent,
     getShortcutConflictWarning,
+    displayShortcut,
     getPlatformInstallInfo
   } = globalThis.DragImageUtils;
 
@@ -55,6 +56,14 @@
 
   function renderPlatformInfo() {
     const info = getPlatformInstallInfo(currentOs, chrome.runtime.id);
+    document.querySelectorAll('kbd').forEach((el) => {
+      el.dataset.key = el.dataset.key || el.textContent;
+      el.textContent = displayShortcut(el.dataset.key, currentOs);
+    });
+    if (btnResetShortcut) {
+      btnResetShortcut.title = `Restaurar ${displayShortcut('Ctrl+Alt+D', currentOs)}`;
+    }
+    renderShortcutState();
     if (nativeTitleEl) {
       nativeTitleEl.textContent = info.title;
     }
@@ -74,7 +83,8 @@
 
   function renderShortcutState() {
     const parsed = parseShortcut(currentSettings.shelfShortcut) || parseShortcut('Ctrl+Alt+D');
-    const label = parsed ? parsed.label : 'Ctrl+Alt+D';
+    const label = displayShortcut(parsed ? parsed.label : 'Ctrl+Alt+D', currentOs);
+    const k = (l) => displayShortcut(l, currentOs);
 
     if (btnRecordShortcut) {
       btnRecordShortcut.classList.toggle('recording', recordingShortcut);
@@ -84,13 +94,13 @@
       btnOpenShelf.textContent = `Abrir / cerrar estante (${label})`;
     }
     if (shortcutHintEl) {
-      const browserWarn = getShortcutConflictWarning(label);
+      const browserWarn = getShortcutConflictWarning(parsed && parsed.label);
       if (osHotKeyConflict) {
         shortcutHintEl.textContent =
-          `Otro programa ya ocupa ${label} en Windows. Aún funciona dentro de Chrome o elige otra combinación.`;
+          `Otro programa ya ocupa ${label} en el sistema. Aún funciona dentro de Chrome o elige otra combinación.`;
         shortcutHintEl.className = 'shortcut-hint warning';
       } else if (browserWarn) {
-        shortcutHintEl.textContent = `${browserWarn} Mejor usa Ctrl+Alt+... o Alt+Shift+...`;
+        shortcutHintEl.textContent = `${browserWarn} Mejor usa ${k('Ctrl+Alt')}+... o ${k('Alt+Shift')}+...`;
         shortcutHintEl.className = 'shortcut-hint warning';
       } else {
         shortcutHintEl.textContent = `Atajo ${label} activo para abrir y cerrar el estante.`;
@@ -323,7 +333,7 @@
       if (formatted) {
         applyNewShortcut(formatted);
       } else if (shortcutHintEl) {
-        shortcutHintEl.textContent = 'Usa Ctrl o Alt + una letra/número, o una tecla F1-F12.';
+        shortcutHintEl.textContent = `Usa ${displayShortcut('Ctrl', currentOs)} u ${displayShortcut('Alt', currentOs)} + una letra/número, o una tecla F1-F12.`;
         shortcutHintEl.className = 'shortcut-hint warning';
       }
     },

@@ -11,6 +11,7 @@ const {
   formatShortcutFromEvent,
   matchesShortcutEvent,
   getShortcutConflictWarning,
+  displayShortcut,
   getPlatformInstallInfo,
   extractBackgroundImageUrls,
   detectImageTypeFromBytes,
@@ -209,4 +210,12 @@ test('uint8ArrayToBase64 and base64ToUint8Array roundtrip large buffers', () => 
   const output = base64ToUint8Array(b64);
   assert.equal(output.length, input.length);
   assert.deepEqual(output, input);
+});
+
+test('displayShortcut uses Control/Option names on macOS only', () => {
+  assert.equal(displayShortcut('Ctrl+Alt+D', 'mac'), 'Control+Option+D');
+  assert.equal(displayShortcut('Ctrl+Alt+Shift+F5', 'mac'), 'Control+Option+Shift+F5');
+  assert.equal(displayShortcut('Ctrl+Alt+D', 'win'), 'Ctrl+Alt+D');
+  assert.equal(displayShortcut('Ctrl+Alt+D', 'linux'), 'Ctrl+Alt+D');
+  assert.equal(parseShortcut(displayShortcut('Ctrl+Alt+D', 'mac')).label, 'Ctrl+Alt+D');
 });

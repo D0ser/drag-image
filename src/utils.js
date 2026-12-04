@@ -220,6 +220,21 @@
   }
 
   /**
+   * Human label for a canonical shortcut on the given OS (macOS names the keys Control/Option).
+   * @param {string} label canonical label, e.g. "Ctrl+Alt+D"
+   * @param {string} os chrome.runtime.getPlatformInfo().os
+   * @returns {string}
+   */
+  function displayShortcut(label, os) {
+    if (os !== 'mac' || typeof label !== 'string') return label;
+    const names = { Ctrl: 'Control', Alt: 'Option' };
+    return label
+      .split('+')
+      .map((p) => names[p] || p)
+      .join('+');
+  }
+
+  /**
    * Warn if a shortcut collides with common browser or OS hotkeys.
    * @param {string} shortcutStr
    * @returns {string|null}
@@ -497,7 +512,7 @@
         title: 'Asistente nativo de macOS',
         buttonLabel: 'Copiar comando Terminal',
         installCommand: `bash ./native-host/macos/install-macos.sh "${cleanId}"`,
-        hintText: 'Ejecuta install-macos.sh dentro de la carpeta del proyecto en Terminal y pulsa Reprobar.',
+        hintText: 'Haz doble clic en install.command (carpeta del proyecto) o pega el comando en Terminal y pulsa Reprobar.',
         copiedFeedback: 'Comando copiado. Ejecútalo dentro de la carpeta del proyecto en Terminal.'
       };
     }
@@ -508,7 +523,7 @@
         title: 'Asistente nativo de Linux',
         buttonLabel: 'Copiar comando Terminal',
         installCommand: `bash ./native-host/linux/install-linux.sh "${cleanId}"`,
-        hintText: 'Ejecuta install-linux.sh dentro de la carpeta del proyecto en Terminal y pulsa Reprobar.',
+        hintText: 'Ejecuta ./install.sh en la carpeta del proyecto o pega el comando en Terminal y pulsa Reprobar.',
         copiedFeedback: 'Comando copiado. Ejecútalo dentro de la carpeta del proyecto en Terminal.'
       };
     }
@@ -532,6 +547,7 @@
     formatShortcutFromEvent,
     matchesShortcutEvent,
     getShortcutConflictWarning,
+    displayShortcut,
     getPlatformInstallInfo,
     extractBackgroundImageUrls,
     detectImageTypeFromBytes,

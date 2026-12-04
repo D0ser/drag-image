@@ -875,7 +875,7 @@
     if (!overlayBadge || !currentTarget) return;
 
     const dims = `${currentTarget.width}×${currentTarget.height}`;
-    const hint = 'Arrastra o Alt+Clic → Estante';
+    const hint = `Arrastra o ${/Mac/.test(navigator.platform) ? 'Option' : 'Alt'}+Clic → Estante`;
 
     if (currentTarget.kind === 'canvas') {
       overlayBadge.textContent = currentTargetBlobUrl

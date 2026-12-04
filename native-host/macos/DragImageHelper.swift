@@ -1,5 +1,6 @@
 import Foundation
 import AppKit
+import Carbon.HIToolbox
 
 // MARK: - Protocol & Mode Helpers
 
@@ -1070,7 +1071,23 @@ private func startStdioLoop(controller: ShelfController) {
                     "bgMode": controller.currentBgMode,
                     "enhanceMode": controller.currentEnhanceMode,
                     "pythonInstalled": readiness.pythonInstalled,
-                    "bgAvailable": readiness.bgAvailable
+                    "bgAvailable": readiness.bgAvailable,
+                    "hotKeyRegistered": DispatchQueue.main.sync { GlobalHotKey.registered },
+                    "shortcut": DispatchQueue.main.sync { GlobalHotKey.shortcut }
+                ])
+
+            case "SET_HOTKEY":
+                let mods = (msg["mods"] as? NSNumber)?.intValue ?? 0
+                let vk = (msg["vk"] as? NSNumber)?.intValue ?? 0
+                let label = (msg["shortcut"] as? String) ?? "Ctrl+Alt+D"
+                let registered = DispatchQueue.main.sync { GlobalHotKey.set(mods: mods, vk: vk, label: label) }
+                sendNativeMessage([
+                    "ok": true,
+                    "type": "HOTKEY_SET",
+                    "id": reqId,
+                    "shortcut": label,
+                    "registered": registered,
+                    "conflict": !registered
                 ])
 
             case "INSTALL_AI_DEPS":
@@ -1188,8 +1205,63 @@ private func startStdioLoop(controller: ShelfController) {
     }
 }
 
+// Global hotkey via Carbon: works outside Chrome and needs no Accessibility permission.
+enum GlobalHotKey {
+    static var ref: EventHotKeyRef?
+    static var handlerInstalled = false
+    static var registered = false
+    static var shortcut = "Ctrl+Alt+D"
+    static var onPress: (() -> Void)?
+
+    // The extension sends Windows virtual-key codes; map them to macOS key codes.
+    static func macKeyCode(vk: Int) -> Int? {
+        let letters = [kVK_ANSI_A, kVK_ANSI_B, kVK_ANSI_C, kVK_ANSI_D, kVK_ANSI_E, kVK_ANSI_F, kVK_ANSI_G,
+                       kVK_ANSI_H, kVK_ANSI_I, kVK_ANSI_J, kVK_ANSI_K, kVK_ANSI_L, kVK_ANSI_M, kVK_ANSI_N,
+                       kVK_ANSI_O, kVK_ANSI_P, kVK_ANSI_Q, kVK_ANSI_R, kVK_ANSI_S, kVK_ANSI_T, kVK_ANSI_U,
+                       kVK_ANSI_V, kVK_ANSI_W, kVK_ANSI_X, kVK_ANSI_Y, kVK_ANSI_Z]
+        let digits = [kVK_ANSI_0, kVK_ANSI_1, kVK_ANSI_2, kVK_ANSI_3, kVK_ANSI_4,
+                      kVK_ANSI_5, kVK_ANSI_6, kVK_ANSI_7, kVK_ANSI_8, kVK_ANSI_9]
+        let fkeys = [kVK_F1, kVK_F2, kVK_F3, kVK_F4, kVK_F5, kVK_F6,
+                     kVK_F7, kVK_F8, kVK_F9, kVK_F10, kVK_F11, kVK_F12]
+        switch vk {
+        case 0x41...0x5A: return letters[vk - 0x41]
+        case 0x30...0x39: return digits[vk - 0x30]
+        case 0x70...0x7B: return fkeys[vk - 0x70]
+        default: return nil
+        }
+    }
+
+    /// Must run on the main thread. mods bitmask from the extension: 1=Alt/Option, 2=Ctrl/Control, 4=Shift.
+    static func set(mods: Int, vk: Int, label: String) -> Bool {
+        if let old = ref { UnregisterEventHotKey(old); ref = nil }
+        shortcut = label
+        registered = false
+        if !handlerInstalled {
+            var spec = EventTypeSpec(eventClass: OSType(kEventClassKeyboard), eventKind: UInt32(kEventHotKeyPressed))
+            InstallEventHandler(GetEventDispatcherTarget(), { _, _, _ in
+                GlobalHotKey.onPress?()
+                return noErr
+            }, 1, &spec, nil, nil)
+            handlerInstalled = true
+        }
+        guard let code = macKeyCode(vk: vk) else { return false }
+        var carbonMods: UInt32 = 0
+        if mods & 1 != 0 { carbonMods |= UInt32(optionKey) }
+        if mods & 2 != 0 { carbonMods |= UInt32(controlKey) }
+        if mods & 4 != 0 { carbonMods |= UInt32(shiftKey) }
+        guard carbonMods != 0 else { return false }
+        var newRef: EventHotKeyRef?
+        let hkId = EventHotKeyID(signature: OSType(0x4452_4749), id: 1) // 'DRGI'
+        registered = RegisterEventHotKey(UInt32(code), carbonMods, hkId, GetEventDispatcherTarget(), 0, &newRef) == noErr
+        ref = registered ? newRef : nil
+        return registered
+    }
+}
+
 private let app = NSApplication.shared
 app.setActivationPolicy(.accessory)
 private let controller = ShelfController()
+GlobalHotKey.onPress = { controller.toggleShelf(x: nil, y: nil) }
+_ = GlobalHotKey.set(mods: 3, vk: 0x44, label: "Ctrl+Alt+D")
 startStdioLoop(controller: controller)
 app.run()

@@ -57,8 +57,8 @@ Por seguridad, Chrome no entrega archivos físicos reales (`CF_HDROP` en Windows
 
 | Acción | Cómo usarlo |
 |---|---|
-| **Mostrar u ocultar el estante (global)** | **`Ctrl + Alt + D`** dentro o fuera de Chrome (personalizable en el popup; respaldo `Alt + Shift + D`) |
-| **Enviar al estante al instante** | `Alt + Clic` sobre cualquier imagen, fondo CSS, `<svg>` o `<canvas>` |
+| **Mostrar u ocultar el estante (global)** | **`Ctrl + Alt + D`** (en macOS **`Control + Option + D`**) dentro o fuera de Chrome (personalizable en el popup; respaldo `Alt + Shift + D` / `Option + Shift + D`) |
+| **Enviar al estante al instante** | `Alt + Clic` (`Option + Clic` en macOS) sobre cualquier imagen, fondo CSS, `<svg>` o `<canvas>` |
 | **Abrir estante mientras arrastras** | Agita el cursor horizontalmente mientras sostienes una imagen |
 | **Menú contextual web** | Clic derecho sobre una imagen → **Enviar al estante flotante DragImage** |
 | **Reprocesar tarjeta en el estante** | Clic derecho sobre una tarjeta → elegir fondo o escala IA (`Original`, `Blanco`, `Sin fondo`, `1×`, `2×`, `4×`) |
@@ -82,11 +82,11 @@ Por seguridad, Chrome no entrega archivos físicos reales (`CF_HDROP` en Windows
 El popup detecta automáticamente si estás en **Windows**, **macOS** o **Linux** y te da el comando exacto con tu ID de extensión:
 
 - **Windows:** Haz doble clic en **`install.bat`** (o pega el comando PowerShell del popup). Compila [`DragImageHelper.exe`](native-host/DragImageHelper.cs) con `.NET Framework 4.x`, registra Native Messaging en `HKCU`, detecta Python ≥ 3.10 (ofreciendo instalar la última versión vía `winget` / `python.org` si falta), crea `~/.dragimage/venv`, instala [`requirements.txt`](native-host/requirements.txt) y precalienta los modelos de IA.
-- **macOS:** Ejecuta en Terminal (requiere Xcode Command Line Tools / `swiftc`):
+- **macOS:** Haz doble clic en **`install.command`** (te pedirá el ID de la extensión) o ejecuta en Terminal (requiere Xcode Command Line Tools / `swiftc`):
   ```bash
   bash ./native-host/macos/install-macos.sh "<EXTENSION_ID>"
   ```
-- **Linux:** Ejecuta en Terminal (requiere `gcc`, `libgtk-3-dev`, `libjson-glib-dev`):
+- **Linux:** Ejecuta **`./install.sh`** o en Terminal (requiere `gcc`, `libgtk-3-dev`, `libjson-glib-dev`):
   ```bash
   bash ./native-host/linux/install-linux.sh "<EXTENSION_ID>"
   ```
@@ -103,6 +103,8 @@ El popup detecta automáticamente si estás en **Windows**, **macOS** o **Linux*
 dragimage/
 ├── manifest.json                         # Configuración Chrome Manifest V3
 ├── install.bat                           # Instalador todo-en-uno para Windows
+├── install.command                       # Instalador doble clic para macOS
+├── install.sh                            # Instalador todo-en-uno para Linux
 ├── DESIGN.md                             # Especificación del sistema visual Liquid Glass
 ├── LICENSE                               # Licencia MIT
 ├── .github/workflows/
