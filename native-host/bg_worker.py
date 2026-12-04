@@ -108,6 +108,10 @@ import numpy as np
 import onnxruntime as ort
 from PIL import Image, ImageFilter, ImageOps
 from rembg import new_session, remove
+try:
+    import vtracer
+except ImportError:
+    vtracer = None
 from scipy.ndimage import gaussian_filter, binary_dilation, binary_fill_holes, find_objects, label as nd_label
 
 _cached_gpu_id = None
@@ -703,6 +707,18 @@ def save_atomic_png(resultado: Image.Image, output_path: str, dpi=(MIN_OUTPUT_DP
     os.replace(tmp_path, output_path)
 
 
+def save_svg(img: Image.Image, svg_path: str):
+    if vtracer is None:
+        raise RuntimeError("Vectorizador SVG no disponible (vtracer)")
+    rgba = img.convert("RGBA")
+    cfg = vtracer.Config(mode="spline", filter_speckle=4)
+    svg = vtracer.convert_pixels(rgba.tobytes(), rgba.width, rgba.height, cfg)
+    tmp_path = svg_path + ".tmp"
+    with open(tmp_path, "w", encoding="utf-8") as f:
+        f.write(svg)
+    os.replace(tmp_path, svg_path)
+
+
 def group_boxes(boxes, pad: int, gap: int):
     """Expande cada (x, y, w, h) por pad y fusiona las que quedan a menos de gap entre si."""
     gs = [[x - pad, y - pad, x + w + pad, y + h + pad] for x, y, w, h in boxes]
@@ -902,7 +918,7 @@ def run_worker():
         t0 = time.time()
         try:
             img, out_dpi = load_input(input_path)
-            watermark, regions, _fmt = parse_job_options(req, *img.size)
+            watermark, regions, fmt = parse_job_options(req, *img.size)
             if watermark != "off" or regions:
                 emit({"event": "progress", "id": job_id, "stage": "watermark", "pct": 10})
             img, wm_engine = remove_watermark(img, watermark, regions, wm_cache, job_id)
@@ -963,12 +979,20 @@ def run_worker():
 
             if wm_engine:
                 engine = f"{wm_engine}+{engine}"
-            save_atomic_png(resultado, output_path, dpi=out_dpi)
+            extra = {}
+            if fmt == "svg":
+                png_path = os.path.splitext(output_path)[0] + ".png"
+                save_atomic_png(resultado, png_path, dpi=out_dpi)
+                save_svg(resultado, output_path)
+                extra["preview"] = png_path
+            else:
+                save_atomic_png(resultado, output_path, dpi=out_dpi)
             emit({
                 "event": "done",
                 "id": job_id,
                 "ok": True,
                 "output": output_path,
+                **extra,
                 "engine": engine,
                 "elapsed": round(time.time() - t0, 2),
             })

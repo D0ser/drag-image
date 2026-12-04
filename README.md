@@ -169,6 +169,9 @@ El código propio de **DragImage** se distribuye bajo la licencia [MIT](LICENSE)
 
 - **[rembg](https://github.com/danielgatis/rembg)** — MIT License.
 - **[IS-Net (`isnet-general-use` / DIS)](https://github.com/xuebinqin/DIS)** — Apache License 2.0.
+- **[LaMa](https://github.com/advimman/lama)** (pesos ONNX de Carve) — Apache License 2.0.
+- **[PaddleOCR](https://github.com/PaddlePaddle/PaddleOCR)** (detector de texto, pesos ONNX) — Apache License 2.0.
+- **[vtracer](https://github.com/visioncortex/vtracer)** — MIT License.
 - **[ONNX Runtime](https://github.com/microsoft/onnxruntime), Pillow, NumPy y SciPy** — licencias permisivas MIT / BSD / HPND.
 - **[upscayl-ncnn](https://github.com/upscayl/upscayl-ncnn) y modelo `high-fidelity-4x` ([Upscayl](https://github.com/upscayl/upscayl))** — GNU AGPL-3.0 (ejecutados como proceso externo opcional descargado por el usuario).
 - **Modelos ONNX de respaldo (`1x-SuperScale_SPAN`, `2xNomosUni`, `4xNomos8k`, vía [OpenModelDB](https://openmodeldb.info/) / [notaneimu/onnx-image-models](https://huggingface.co/notaneimu/onnx-image-models))** — Creative Commons Attribution 4.0 (CC BY 4.0; créditos a Philip Hofmann / autores de OpenModelDB).

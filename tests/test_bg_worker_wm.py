@@ -151,5 +151,23 @@ class RemoveWatermarkTest(unittest.TestCase):
         self.assertAlmostEqual(w, 454, delta=4); self.assertAlmostEqual(h, 94, delta=4)
 
 
+class SaveSvgTest(unittest.TestCase):
+    def test_writes_svg_with_paths(self):
+        with tempfile.TemporaryDirectory() as d:
+            p = os.path.join(d, "a.svg")
+            img = Image.new("RGBA", (32, 32), (0, 0, 0, 0))
+            img.paste((255, 0, 0, 255), (4, 4, 28, 28))
+            bw.save_svg(img, p)
+            txt = open(p, encoding="utf-8").read()
+            self.assertTrue(txt.lstrip().startswith(("<?xml", "<svg")))
+            self.assertIn("<path", txt)
+            self.assertEqual(os.listdir(d), ["a.svg"])
+
+    def test_missing_vtracer(self):
+        with mock.patch.object(bw, "vtracer", None):
+            with self.assertRaisesRegex(RuntimeError, "Vectorizador SVG no disponible"):
+                bw.save_svg(Image.new("RGB", (4, 4)), "/nonexistent/x.svg")
+
+
 if __name__ == "__main__":
     unittest.main()
