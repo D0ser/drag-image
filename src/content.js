@@ -610,6 +610,12 @@
     const enhanceMode = utils.normalizeEnhanceMode
       ? utils.normalizeEnhanceMode(settings.enhanceMode)
       : (settings.enhanceMode || 'off');
+    const watermarkMode = utils.normalizeWatermarkMode
+      ? utils.normalizeWatermarkMode(settings.watermarkMode)
+      : 'off';
+    const outputFormat = utils.normalizeOutputFormat
+      ? utils.normalizeOutputFormat(settings.outputFormat)
+      : 'png';
     let payload = null;
     if (targetSnapshot.url) {
       payload = {
@@ -618,6 +624,8 @@
         convertWebpAvif: Boolean(settings.convertWebpAvif),
         bgMode,
         enhanceMode,
+        watermarkMode,
+        outputFormat,
         showShelf: true,
         x: screenX,
         y: screenY
@@ -632,6 +640,8 @@
         base64,
         bgMode,
         enhanceMode,
+        watermarkMode,
+        outputFormat,
         showShelf: true,
         x: screenX,
         y: screenY
@@ -645,7 +655,11 @@
       showToast('Conecta el Asistente nativo desde el popup de DragImage', true);
     } else if (res.processing) {
       let msg = 'Procesando en el estante...';
-      if (bgMode !== 'original' && enhanceMode !== 'off') {
+      if (watermarkMode === 'auto') {
+        msg = 'Quitando marca de agua en el estante...';
+      } else if (outputFormat === 'svg') {
+        msg = 'Vectorizando a SVG en el estante...';
+      } else if (bgMode !== 'original' && enhanceMode !== 'off') {
         msg = `Procesando fondo y mejora ${enhanceMode.toUpperCase()} en el estante...`;
       } else if (enhanceMode !== 'off') {
         msg = `Mejorando calidad ${enhanceMode.toUpperCase()} en el estante...`;

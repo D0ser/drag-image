@@ -14,6 +14,8 @@
     altPierceMode: true,
     bgMode: 'original',
     enhanceMode: 'off',
+    watermarkMode: 'off',
+    outputFormat: 'png',
     shelfShortcut: 'Ctrl+Alt+D',
     themeMode: 'auto',
     disabledHosts: []
@@ -45,6 +47,16 @@
       return clean;
     }
     return 'off';
+  }
+
+  /** @returns {'off'|'auto'} */
+  function normalizeWatermarkMode(mode) {
+    return typeof mode === 'string' && mode.trim().toLowerCase() === 'auto' ? 'auto' : 'off';
+  }
+
+  /** @returns {'png'|'svg'} */
+  function normalizeOutputFormat(fmt) {
+    return typeof fmt === 'string' && fmt.trim().toLowerCase() === 'svg' ? 'svg' : 'png';
   }
 
   /**
@@ -542,6 +554,8 @@
     DEFAULT_SETTINGS,
     normalizeBgMode,
     normalizeEnhanceMode,
+    normalizeWatermarkMode,
+    normalizeOutputFormat,
     normalizeThemeMode,
     parseShortcut,
     formatShortcutFromEvent,

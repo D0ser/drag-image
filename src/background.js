@@ -4,6 +4,8 @@ const {
   DEFAULT_SETTINGS,
   normalizeBgMode,
   normalizeEnhanceMode,
+  normalizeWatermarkMode,
+  normalizeOutputFormat,
   normalizeThemeMode,
   parseShortcut,
   detectImageTypeFromBytes,
@@ -88,6 +90,10 @@ function ensureNativePort() {
       } else if (msg.type === 'ENHANCE_MODE_CHANGED') {
         const enhanceMode = normalizeEnhanceMode(msg.enhanceMode);
         chrome.storage.sync.set({ enhanceMode });
+      } else if (msg.type === 'WATERMARK_MODE_CHANGED') {
+        chrome.storage.sync.set({ watermarkMode: normalizeWatermarkMode(msg.watermarkMode) });
+      } else if (msg.type === 'OUTPUT_FORMAT_CHANGED') {
+        chrome.storage.sync.set({ outputFormat: normalizeOutputFormat(msg.outputFormat) });
       }
       return;
     }
@@ -117,6 +123,8 @@ function ensureNativePort() {
             parseShortcut(settings.shelfShortcut) || parseShortcut('Ctrl+Alt+D');
           port.postMessage({ type: 'SET_BG_MODE', bgMode: normalizeBgMode(settings.bgMode) });
           port.postMessage({ type: 'SET_ENHANCE_MODE', enhanceMode: normalizeEnhanceMode(settings.enhanceMode) });
+          port.postMessage({ type: 'SET_WATERMARK_MODE', watermarkMode: normalizeWatermarkMode(settings.watermarkMode) });
+          port.postMessage({ type: 'SET_OUTPUT_FORMAT', outputFormat: normalizeOutputFormat(settings.outputFormat) });
           port.postMessage({ type: 'SET_THEME', themeMode: normalizeThemeMode(settings.themeMode) });
           if (parsedShortcut) {
             port.postMessage({
@@ -194,6 +202,8 @@ chrome.contextMenus.onClicked.addListener(async (info, tab) => {
   const tabId = tab && tab.id ? tab.id : null;
   const bgMode = normalizeBgMode(settings.bgMode);
   const enhanceMode = normalizeEnhanceMode(settings.enhanceMode);
+  const watermarkMode = normalizeWatermarkMode(settings.watermarkMode);
+  const outputFormat = normalizeOutputFormat(settings.outputFormat);
 
   try {
     const result = await handleSendToShelf({
@@ -201,6 +211,8 @@ chrome.contextMenus.onClicked.addListener(async (info, tab) => {
       convertWebpAvif: settings.convertWebpAvif,
       bgMode,
       enhanceMode,
+      watermarkMode,
+      outputFormat,
       showShelf: true
     });
     notifyTabToast(
@@ -227,6 +239,8 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
           version: res && res.version ? res.version : null,
           bgMode: res && res.bgMode ? normalizeBgMode(res.bgMode) : 'original',
           enhanceMode: res && res.enhanceMode ? normalizeEnhanceMode(res.enhanceMode) : 'off',
+          watermarkMode: normalizeWatermarkMode(res && res.watermarkMode),
+          outputFormat: normalizeOutputFormat(res && res.outputFormat),
           pythonInstalled: res && typeof res.pythonInstalled === 'boolean' ? res.pythonInstalled : Boolean(res && res.bgAvailable),
           bgAvailable: Boolean(res && res.bgAvailable),
           hotKeyRegistered: Boolean(res && res.hotKeyRegistered),
@@ -275,6 +289,34 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     const enhanceMode = normalizeEnhanceMode(message.enhanceMode);
     sendNativeRequest({ type: 'SET_ENHANCE_MODE', enhanceMode }, 3000)
       .then((res) => sendResponse(res || { ok: true, enhanceMode }))
+      .catch((err) =>
+        sendResponse({
+          ok: false,
+          nativeUnavailable: true,
+          error: err && err.message ? err.message : String(err)
+        })
+      );
+    return true;
+  }
+
+  if (message.type === 'SET_WATERMARK_MODE') {
+    const watermarkMode = normalizeWatermarkMode(message.watermarkMode);
+    sendNativeRequest({ type: 'SET_WATERMARK_MODE', watermarkMode }, 3000)
+      .then((res) => sendResponse(res || { ok: true, watermarkMode }))
+      .catch((err) =>
+        sendResponse({
+          ok: false,
+          nativeUnavailable: true,
+          error: err && err.message ? err.message : String(err)
+        })
+      );
+    return true;
+  }
+
+  if (message.type === 'SET_OUTPUT_FORMAT') {
+    const outputFormat = normalizeOutputFormat(message.outputFormat);
+    sendNativeRequest({ type: 'SET_OUTPUT_FORMAT', outputFormat }, 3000)
+      .then((res) => sendResponse(res || { ok: true, outputFormat }))
       .catch((err) =>
         sendResponse({
           ok: false,
@@ -386,6 +428,12 @@ async function handleSendToShelf(params) {
   const enhanceMode = params.enhanceMode
     ? normalizeEnhanceMode(params.enhanceMode)
     : normalizeEnhanceMode(settings.enhanceMode);
+  const watermarkMode = params.watermarkMode
+    ? normalizeWatermarkMode(params.watermarkMode)
+    : normalizeWatermarkMode(settings.watermarkMode);
+  const outputFormat = params.outputFormat
+    ? normalizeOutputFormat(params.outputFormat)
+    : normalizeOutputFormat(settings.outputFormat);
   let filename = params.filename || 'imagen.png';
   let base64 = params.base64 || '';
   let mime = 'image/png';
@@ -412,6 +460,8 @@ async function handleSendToShelf(params) {
         base64,
         bgMode,
         enhanceMode,
+        watermarkMode,
+        outputFormat,
         addToShelf: true,
         showShelf: params.showShelf !== false,
         x: params.x,
@@ -439,6 +489,8 @@ async function handleSendToShelf(params) {
     converted,
     bgMode: staged.bgMode ? normalizeBgMode(staged.bgMode) : bgMode,
     enhanceMode: staged.enhanceMode ? normalizeEnhanceMode(staged.enhanceMode) : enhanceMode,
+    watermarkMode: staged.watermarkMode ? normalizeWatermarkMode(staged.watermarkMode) : watermarkMode,
+    outputFormat: staged.outputFormat ? normalizeOutputFormat(staged.outputFormat) : outputFormat,
     processing: Boolean(staged.processing)
   };
 }

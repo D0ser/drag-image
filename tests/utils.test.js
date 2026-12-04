@@ -6,6 +6,8 @@ const {
   DEFAULT_SETTINGS,
   normalizeBgMode,
   normalizeEnhanceMode,
+  normalizeWatermarkMode,
+  normalizeOutputFormat,
   normalizeThemeMode,
   parseShortcut,
   formatShortcutFromEvent,
@@ -218,4 +220,13 @@ test('displayShortcut uses Control/Option names on macOS only', () => {
   assert.equal(displayShortcut('Ctrl+Alt+D', 'win'), 'Ctrl+Alt+D');
   assert.equal(displayShortcut('Ctrl+Alt+D', 'linux'), 'Ctrl+Alt+D');
   assert.equal(parseShortcut(displayShortcut('Ctrl+Alt+D', 'mac')).label, 'Ctrl+Alt+D');
+});
+
+test('watermarkMode and outputFormat defaults and normalizers', () => {
+  assert.equal(DEFAULT_SETTINGS.watermarkMode, 'off');
+  assert.equal(DEFAULT_SETTINGS.outputFormat, 'png');
+  assert.equal(normalizeWatermarkMode('AUTO'), 'auto');
+  assert.equal(normalizeWatermarkMode(5), 'off');
+  assert.equal(normalizeOutputFormat(' SVG '), 'svg');
+  assert.equal(normalizeOutputFormat('jpg'), 'png');
 });

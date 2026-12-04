@@ -125,6 +125,32 @@
 
       <div class="setting-row setting-row-stack">
         <div class="setting-row-top">
+          <div class="setting-text">
+            <div class="setting-title">Marca de agua IA</div>
+            <div class="setting-desc">Borra marcas de texto con LaMa (local)</div>
+          </div>
+        </div>
+        <div id="watermark-mode-control" class="segmented-control" role="radiogroup" aria-label="Quitar marca de agua con IA">
+          <button type="button" class="segment-btn active" data-watermark-mode="off">Off</button>
+          <button type="button" class="segment-btn" data-watermark-mode="auto">Auto</button>
+        </div>
+      </div>
+
+      <div class="setting-row setting-row-stack">
+        <div class="setting-row-top">
+          <div class="setting-text">
+            <div class="setting-title">Formato de salida</div>
+            <div class="setting-desc">PNG o vectorizado a SVG</div>
+          </div>
+        </div>
+        <div id="output-format-control" class="segmented-control" role="radiogroup" aria-label="Formato de salida">
+          <button type="button" class="segment-btn active" data-output-format="png">PNG</button>
+          <button type="button" class="segment-btn" data-output-format="svg">SVG</button>
+        </div>
+      </div>
+
+      <div class="setting-row setting-row-stack">
+        <div class="setting-row-top">
           <div class="row-icon" aria-hidden="true">
             <svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
               <circle cx="10" cy="10" r="3.2"></circle>

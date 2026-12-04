@@ -5,6 +5,8 @@
     DEFAULT_SETTINGS,
     normalizeBgMode,
     normalizeEnhanceMode,
+    normalizeWatermarkMode,
+    normalizeOutputFormat,
     normalizeThemeMode,
     parseShortcut,
     formatShortcutFromEvent,
@@ -19,6 +21,8 @@
   const toggleAlt = document.getElementById('toggle-alt');
   const bgModeButtons = Array.from(document.querySelectorAll('#bg-mode-control .segment-btn'));
   const enhanceModeButtons = Array.from(document.querySelectorAll('#enhance-mode-control .segment-btn'));
+  const watermarkModeButtons = Array.from(document.querySelectorAll('#watermark-mode-control .segment-btn'));
+  const outputFormatButtons = Array.from(document.querySelectorAll('#output-format-control .segment-btn'));
   const themeModeButtons = Array.from(document.querySelectorAll('#theme-mode-control .segment-btn'));
   const bgModeHint = document.getElementById('bg-mode-hint');
   const controlsEl = document.getElementById('controls');
@@ -130,6 +134,20 @@
       btn.setAttribute('aria-checked', isSelected ? 'true' : 'false');
     }
 
+    const activeWatermarkMode = normalizeWatermarkMode(currentSettings.watermarkMode);
+    for (const btn of watermarkModeButtons) {
+      const isSelected = btn.dataset.watermarkMode === activeWatermarkMode;
+      btn.classList.toggle('active', isSelected);
+      btn.setAttribute('aria-checked', isSelected ? 'true' : 'false');
+    }
+
+    const activeOutputFormat = normalizeOutputFormat(currentSettings.outputFormat);
+    for (const btn of outputFormatButtons) {
+      const isSelected = btn.dataset.outputFormat === activeOutputFormat;
+      btn.classList.toggle('active', isSelected);
+      btn.setAttribute('aria-checked', isSelected ? 'true' : 'false');
+    }
+
     const activeThemeMode = normalizeThemeMode(currentSettings.themeMode);
     for (const btn of themeModeButtons) {
       const isSelected = btn.dataset.themeMode === activeThemeMode;
@@ -139,7 +157,7 @@
 
     renderShortcutState();
 
-    if (!bgAvailable && (activeBgMode !== 'original' || activeEnhanceMode !== 'off')) {
+    if (!bgAvailable && (activeBgMode !== 'original' || activeEnhanceMode !== 'off' || activeWatermarkMode !== 'off' || activeOutputFormat !== 'png')) {
       bgModeHint.textContent = pythonInstalled
         ? 'Faltan librerías IA; instala con el botón inferior o usará Original.'
         : 'No se detectó Python; instala Python + IA con el botón inferior.';
@@ -271,6 +289,26 @@
       const enhanceMode = normalizeEnhanceMode(btn.dataset.enhanceMode);
       saveSetting({ enhanceMode });
       chrome.runtime.sendMessage({ type: 'SET_ENHANCE_MODE', enhanceMode }, () => {
+        void chrome.runtime.lastError;
+      });
+    });
+  }
+
+  for (const btn of watermarkModeButtons) {
+    btn.addEventListener('click', () => {
+      const watermarkMode = normalizeWatermarkMode(btn.dataset.watermarkMode);
+      saveSetting({ watermarkMode });
+      chrome.runtime.sendMessage({ type: 'SET_WATERMARK_MODE', watermarkMode }, () => {
+        void chrome.runtime.lastError;
+      });
+    });
+  }
+
+  for (const btn of outputFormatButtons) {
+    btn.addEventListener('click', () => {
+      const outputFormat = normalizeOutputFormat(btn.dataset.outputFormat);
+      saveSetting({ outputFormat });
+      chrome.runtime.sendMessage({ type: 'SET_OUTPUT_FORMAT', outputFormat }, () => {
         void chrome.runtime.lastError;
       });
     });
