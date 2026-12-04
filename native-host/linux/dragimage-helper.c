@@ -16,7 +16,7 @@
 
 typedef struct ShelfItem ShelfItem;
 typedef struct BgJob BgJob;
-// Manual watermark box [x, y, w, h] in original pixel coords
+// Manual watermark box [x, y, w, h] in EXIF-oriented original pixel coords
 typedef int WmRegion[4];
 
 struct BgJob {
@@ -40,7 +40,7 @@ struct ShelfItem {
     char *active_enhance;
     char *active_wm;
     char *active_format;
-    GArray *regions; /* WmRegion; editor lands in Task 11 */
+    GArray *regions; /* WmRegion, EXIF-oriented original pixel coords */
     char *preview_path; /* PNG thumbnail source when file_path is an SVG */
     GHashTable *cached_outputs;
     GHashTable *cached_previews;
@@ -805,6 +805,263 @@ static void on_menu_fmt_selected(GtkMenuItem *mi, gpointer data) {
     if (item && !item->disposed) start_processing(item, item->active_bg, item->active_enhance, item->active_wm, fmt);
 }
 
+// --- Watermark region editor ---
+
+// r and view_img in view pixels (Y down, top-left origin). Writes [x,y,w,h] in EXIF-oriented original
+// pixels, clipped to the image; returns FALSE (out = zeros) if nothing is left.
+static gboolean view_rect_to_image_rect(const GdkRectangle *r, const GdkRectangle *view_img,
+                                        int orig_w, int orig_h, int out[4]) {
+    out[0] = out[1] = out[2] = out[3] = 0;
+    int x0 = MAX(r->x, view_img->x);
+    int y0 = MAX(r->y, view_img->y);
+    int x1 = MIN(r->x + r->width, view_img->x + view_img->width);
+    int y1 = MIN(r->y + r->height, view_img->y + view_img->height);
+    if (x1 <= x0 || y1 <= y0 || view_img->width <= 0 || view_img->height <= 0) return FALSE;
+    double sx = (double)orig_w / view_img->width;
+    double sy = (double)orig_h / view_img->height;
+    // Values are >= 0, so +0.5 truncation rounds half away from zero (no libm needed)
+    int ix0 = (int)((x0 - view_img->x) * sx + 0.5);
+    int iy0 = (int)((y0 - view_img->y) * sy + 0.5);
+    int ix1 = (int)((x1 - view_img->x) * sx + 0.5);
+    int iy1 = (int)((y1 - view_img->y) * sy + 0.5);
+    if (ix1 <= ix0 || iy1 <= iy0) return FALSE;
+    out[0] = ix0;
+    out[1] = iy0;
+    out[2] = ix1 - ix0;
+    out[3] = iy1 - iy0;
+    return TRUE;
+}
+
+typedef struct {
+    GtkWidget *area;
+    GdkPixbuf *pixbuf;   /* shown image, owned */
+    int orig_w, orig_h;  /* EXIF-oriented original size */
+    GArray *existing;    /* WmRegion copy, read-only */
+    GArray *new_rects;   /* GdkRectangle in view pixels */
+    int dragging;
+    int start_x, start_y;
+    GdkRectangle drag;
+} WmEditor;
+
+// Aspect-fit, centered
+static GdkRectangle wm_editor_image_rect(WmEditor *ed) {
+    GdkRectangle ir = {0, 0, 0, 0};
+    int cw = gtk_widget_get_allocated_width(ed->area);
+    int ch = gtk_widget_get_allocated_height(ed->area);
+    int pw = gdk_pixbuf_get_width(ed->pixbuf);
+    int ph = gdk_pixbuf_get_height(ed->pixbuf);
+    if (cw <= 0 || ch <= 0 || pw <= 0 || ph <= 0) return ir;
+    double k = MIN((double)cw / pw, (double)ch / ph);
+    ir.width = (int)(pw * k);
+    ir.height = (int)(ph * k);
+    ir.x = (cw - ir.width) / 2;
+    ir.y = (ch - ir.height) / 2;
+    return ir;
+}
+
+static gboolean on_wm_editor_draw(GtkWidget *w, cairo_t *cr, gpointer data) {
+    WmEditor *ed = (WmEditor *)data;
+    cairo_set_source_rgb(cr, 14 / 255.0, 17 / 255.0, 26 / 255.0);
+    cairo_paint(cr);
+    GdkRectangle ir = wm_editor_image_rect(ed);
+    if (ir.width <= 0 || ir.height <= 0 || ed->orig_w <= 0 || ed->orig_h <= 0) return FALSE;
+
+    cairo_save(cr);
+    cairo_translate(cr, ir.x, ir.y);
+    cairo_scale(cr, (double)ir.width / gdk_pixbuf_get_width(ed->pixbuf),
+                (double)ir.height / gdk_pixbuf_get_height(ed->pixbuf));
+    gdk_cairo_set_source_pixbuf(cr, ed->pixbuf, 0, 0);
+    cairo_paint(cr);
+    cairo_restore(cr);
+
+    // Existing regions are read-only: fainter fill, no outline
+    double kx = (double)ir.width / ed->orig_w;
+    double ky = (double)ir.height / ed->orig_h;
+    cairo_set_source_rgba(cr, 1.0, 59 / 255.0, 48 / 255.0, 55 / 255.0);
+    for (guint i = 0; i < ed->existing->len; i++) {
+        WmRegion *r = &g_array_index(ed->existing, WmRegion, i);
+        cairo_rectangle(cr, ir.x + (*r)[0] * kx, ir.y + (*r)[1] * ky, (*r)[2] * kx, (*r)[3] * ky);
+    }
+    cairo_fill(cr);
+
+    cairo_set_line_width(cr, 1.0);
+    guint n = ed->new_rects->len;
+    for (guint i = 0; i <= n; i++) {
+        GdkRectangle *r;
+        if (i < n) r = &g_array_index(ed->new_rects, GdkRectangle, i);
+        else if (ed->dragging && ed->drag.width > 0 && ed->drag.height > 0) r = &ed->drag;
+        else break;
+        cairo_rectangle(cr, r->x, r->y, r->width, r->height);
+        cairo_set_source_rgba(cr, 1.0, 59 / 255.0, 48 / 255.0, 90 / 255.0);
+        cairo_fill(cr);
+        cairo_rectangle(cr, r->x + 0.5, r->y + 0.5, r->width - 1, r->height - 1);
+        cairo_set_source_rgba(cr, 1.0, 59 / 255.0, 48 / 255.0, 230 / 255.0);
+        cairo_stroke(cr);
+    }
+    (void)w;
+    return FALSE;
+}
+
+static gboolean on_wm_editor_press(GtkWidget *w, GdkEventButton *ev, gpointer data) {
+    (void)w;
+    WmEditor *ed = (WmEditor *)data;
+    if (ev->type != GDK_BUTTON_PRESS || ev->button != 1) return FALSE;
+    ed->dragging = 1;
+    ed->start_x = (int)ev->x;
+    ed->start_y = (int)ev->y;
+    ed->drag = (GdkRectangle){0, 0, 0, 0};
+    return TRUE;
+}
+
+static gboolean on_wm_editor_motion(GtkWidget *w, GdkEventMotion *ev, gpointer data) {
+    WmEditor *ed = (WmEditor *)data;
+    if (!ed->dragging) return FALSE;
+    int x = (int)ev->x;
+    int y = (int)ev->y;
+    GdkRectangle r = {MIN(ed->start_x, x), MIN(ed->start_y, y), ABS(x - ed->start_x), ABS(y - ed->start_y)};
+    GdkRectangle ir = wm_editor_image_rect(ed);
+    if (!gdk_rectangle_intersect(&r, &ir, &ed->drag)) ed->drag = (GdkRectangle){0, 0, 0, 0};
+    gtk_widget_queue_draw(w);
+    return TRUE;
+}
+
+static gboolean on_wm_editor_release(GtkWidget *w, GdkEventButton *ev, gpointer data) {
+    WmEditor *ed = (WmEditor *)data;
+    if (ev->button != 1 || !ed->dragging) return FALSE;
+    if (ed->drag.width >= 4 && ed->drag.height >= 4) {
+        g_array_append_val(ed->new_rects, ed->drag);
+    } else {
+        // Plain click removes a new rectangle; existing regions stay (regions only accumulate)
+        for (guint i = ed->new_rects->len; i > 0; i--) {
+            GdkRectangle *r = &g_array_index(ed->new_rects, GdkRectangle, i - 1);
+            if (ed->start_x >= r->x && ed->start_x < r->x + r->width &&
+                ed->start_y >= r->y && ed->start_y < r->y + r->height) {
+                g_array_remove_index(ed->new_rects, i - 1);
+                break;
+            }
+        }
+    }
+    ed->dragging = 0;
+    ed->drag = (GdkRectangle){0, 0, 0, 0};
+    gtk_widget_queue_draw(w);
+    return TRUE;
+}
+
+static void on_wm_editor_realize(GtkWidget *w, gpointer data) {
+    (void)data;
+    GdkCursor *c = gdk_cursor_new_for_display(gtk_widget_get_display(w), GDK_CROSSHAIR);
+    gdk_window_set_cursor(gtk_widget_get_window(w), c);
+    if (c) g_object_unref(c);
+}
+
+static gboolean path_is_svg(const char *p) {
+    const char *dot = p ? strrchr(p, '.') : NULL;
+    return dot && g_ascii_strcasecmp(dot, ".svg") == 0;
+}
+
+// Loads path rotated per EXIF (matches the worker's exif_transpose); NULL on failure. Never SVG.
+static GdkPixbuf *load_oriented_pixbuf(const char *path) {
+    if (!path || path_is_svg(path)) return NULL;
+    GdkPixbuf *raw = gdk_pixbuf_new_from_file(path, NULL);
+    if (!raw) return NULL;
+    GdkPixbuf *o = gdk_pixbuf_apply_embedded_orientation(raw);
+    g_object_unref(raw);
+    return o;
+}
+
+static void open_watermark_editor(ShelfItem *item) {
+    if (!item || item->disposed || !g_window) return;
+    GdkPixbuf *orig = load_oriented_pixbuf(item->original_path);
+    const char *shown = (item->preview_path && g_file_test(item->preview_path, G_FILE_TEST_EXISTS))
+        ? item->preview_path : item->file_path;
+    GdkPixbuf *pb = NULL;
+    if (orig && !path_is_svg(shown)) {
+        pb = g_strcmp0(shown, item->original_path) == 0 ? g_object_ref(orig) : gdk_pixbuf_new_from_file(shown, NULL);
+    }
+    if (!pb) {
+        if (orig) g_object_unref(orig);
+        if (g_footer_label) gtk_label_set_text(GTK_LABEL(g_footer_label), "No se pudo abrir la imagen para marcar");
+        return;
+    }
+
+    WmEditor ed = {0};
+    ed.pixbuf = pb;
+    ed.orig_w = gdk_pixbuf_get_width(orig);
+    ed.orig_h = gdk_pixbuf_get_height(orig);
+    g_object_unref(orig);
+    ed.existing = g_array_sized_new(FALSE, FALSE, sizeof(WmRegion), item->regions->len);
+    g_array_append_vals(ed.existing, item->regions->data, item->regions->len);
+    ed.new_rects = g_array_new(FALSE, FALSE, sizeof(GdkRectangle));
+    // The host can remove the item while the dialog's nested loop runs; recheck by identity + path
+    char *orig_path = g_strdup(item->original_path);
+
+    GtkWidget *dlg = gtk_dialog_new_with_buttons("Marcar marca de agua", GTK_WINDOW(g_window),
+        GTK_DIALOG_MODAL | GTK_DIALOG_DESTROY_WITH_PARENT,
+        "Cancelar", GTK_RESPONSE_CANCEL, "Borrar marcas", GTK_RESPONSE_ACCEPT, NULL);
+    gtk_dialog_set_default_response(GTK_DIALOG(dlg), GTK_RESPONSE_ACCEPT);
+    gtk_window_set_keep_above(GTK_WINDOW(dlg), TRUE);
+    gtk_window_set_resizable(GTK_WINDOW(dlg), FALSE);
+    GdkVisual *visual = gdk_screen_get_rgba_visual(gtk_widget_get_screen(dlg));
+    if (visual) gtk_widget_set_visual(dlg, visual);
+    // Same glass pills as the shelf (the screen-wide CSS also styles the dialog's window node)
+    gtk_style_context_add_class(gtk_widget_get_style_context(
+        gtk_dialog_get_widget_for_response(GTK_DIALOG(dlg), GTK_RESPONSE_CANCEL)), "mode-pill");
+    gtk_style_context_add_class(gtk_widget_get_style_context(
+        gtk_dialog_get_widget_for_response(GTK_DIALOG(dlg), GTK_RESPONSE_ACCEPT)), "accent-pill");
+
+    GtkWidget *content = gtk_dialog_get_content_area(GTK_DIALOG(dlg));
+    gtk_container_set_border_width(GTK_CONTAINER(content), 12);
+    gtk_box_set_spacing(GTK_BOX(content), 8);
+    ed.area = gtk_drawing_area_new();
+    gtk_widget_set_size_request(ed.area, 576, 432);
+    gtk_widget_add_events(ed.area, GDK_BUTTON_PRESS_MASK | GDK_BUTTON_RELEASE_MASK | GDK_POINTER_MOTION_MASK);
+    g_signal_connect(ed.area, "draw", G_CALLBACK(on_wm_editor_draw), &ed);
+    g_signal_connect(ed.area, "button-press-event", G_CALLBACK(on_wm_editor_press), &ed);
+    g_signal_connect(ed.area, "motion-notify-event", G_CALLBACK(on_wm_editor_motion), &ed);
+    g_signal_connect(ed.area, "button-release-event", G_CALLBACK(on_wm_editor_release), &ed);
+    g_signal_connect(ed.area, "realize", G_CALLBACK(on_wm_editor_realize), NULL);
+    gtk_box_pack_start(GTK_BOX(content), ed.area, TRUE, TRUE, 0);
+    GtkWidget *hint = gtk_label_new("Arrastra para marcar · clic en una marca nueva para quitarla");
+    gtk_style_context_add_class(gtk_widget_get_style_context(hint), "wm-hint");
+    gtk_widget_set_halign(hint, GTK_ALIGN_START);
+    gtk_box_pack_start(GTK_BOX(content), hint, FALSE, FALSE, 0);
+    gtk_widget_show_all(dlg);
+
+    int response = gtk_dialog_run(GTK_DIALOG(dlg));
+    GArray *added = g_array_new(FALSE, FALSE, sizeof(WmRegion));
+    if (response == GTK_RESPONSE_ACCEPT) {
+        GdkRectangle ir = wm_editor_image_rect(&ed);
+        for (guint i = 0; i < ed.new_rects->len; i++) {
+            WmRegion r;
+            if (view_rect_to_image_rect(&g_array_index(ed.new_rects, GdkRectangle, i), &ir, ed.orig_w, ed.orig_h, r)) {
+                g_array_append_val(added, r);
+            }
+        }
+    }
+    gtk_widget_destroy(dlg);
+
+    gboolean alive = FALSE;
+    for (guint i = 0; g_items && i < g_items->len; i++) {
+        ShelfItem *it = (ShelfItem *)g_ptr_array_index(g_items, i);
+        if (it == item && !it->disposed && g_strcmp0(it->original_path, orig_path) == 0) alive = TRUE;
+    }
+    if (alive && added->len > 0) {
+        g_array_append_vals(item->regions, added->data, added->len);
+        start_processing(item, item->active_bg, item->active_enhance, item->active_wm, item->active_format);
+    }
+
+    g_array_unref(added);
+    g_array_unref(ed.new_rects);
+    g_array_unref(ed.existing);
+    g_object_unref(ed.pixbuf);
+    g_free(orig_path);
+}
+
+static void on_menu_mark_selected(GtkMenuItem *mi, gpointer data) {
+    (void)mi;
+    open_watermark_editor((ShelfItem *)data);
+}
+
 static void on_menu_remove_selected(GtkMenuItem *mi, gpointer data) {
     (void)mi;
     remove_shelf_item((ShelfItem *)data);
@@ -841,9 +1098,8 @@ static gboolean on_card_button_press(GtkWidget *w, GdkEventButton *ev, gpointer 
             g_signal_connect(mi, "activate", G_CALLBACK(on_menu_wm_selected), (gpointer)wm_vals[i]);
             gtk_menu_shell_append(GTK_MENU_SHELL(menu), mi);
         }
-        // Region editor lands in Task 11; disabled until then
         GtkWidget *mark = gtk_menu_item_new_with_label("Marcar marca de agua…");
-        gtk_widget_set_sensitive(mark, FALSE);
+        g_signal_connect(mark, "activate", G_CALLBACK(on_menu_mark_selected), item);
         gtk_menu_shell_append(GTK_MENU_SHELL(menu), mark);
         gtk_menu_shell_append(GTK_MENU_SHELL(menu), gtk_separator_menu_item_new());
         const char *fmt_labels[2] = {"Formato: PNG", "Formato: SVG"};
@@ -1239,7 +1495,8 @@ static void ensure_shelf_window(void) {
         ".accent-pill { background-color: #0a84ff; color: #ffffff; border-radius: 999px; font-weight: bold; padding: 3px 10px; }"
         ".remove-btn { background-color: rgba(255,69,58,0.88); color: #ffffff; border-radius: 999px; padding: 0px 5px; font-weight: bold; }"
         ".mode-badge { background-color: rgba(15,23,42,0.88); color: #f8fafc; border-radius: 6px; padding: 1px 5px; font-size: 9px; font-weight: bold; }"
-        ".progress-label { background-color: rgba(9,10,15,0.75); color: #ffffff; border-radius: 6px; padding: 2px 6px; font-weight: bold; font-size: 10px; }";
+        ".progress-label { background-color: rgba(9,10,15,0.75); color: #ffffff; border-radius: 6px; padding: 2px 6px; font-weight: bold; font-size: 10px; }"
+        ".wm-hint { color: #94a3b8; font-size: 11px; }";
     gtk_css_provider_load_from_data(css, style, -1, NULL);
     gtk_style_context_add_provider_for_screen(screen, GTK_STYLE_PROVIDER(css), GTK_STYLE_PROVIDER_PRIORITY_APPLICATION);
     g_object_unref(css);
@@ -1697,6 +1954,15 @@ static void *stdio_reader_loop(void *arg) {
 
 int main(int argc, char **argv) {
     g_has_display = gtk_init_check(&argc, &argv) ? 1 : 0;
+#ifdef DRAGIMAGE_DEBUG
+    {
+        GdkRectangle r = {10, 10, 20, 10}, v = {0, 0, 100, 50};
+        int o[4];
+        gboolean ok = view_rect_to_image_rect(&r, &v, 400, 200, o);
+        g_assert(ok && o[0] == 40 && o[1] == 40 && o[2] == 80 && o[3] == 40);
+        (void)ok;
+    }
+#endif
 
     pthread_t reader_thread;
     pthread_create(&reader_thread, NULL, stdio_reader_loop, NULL);
