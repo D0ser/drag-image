@@ -78,6 +78,13 @@ UPSCAYL_ZIP_URLS = {
 UPSCAYL_MODEL_NAME = "high-fidelity-4x"
 UPSCAYL_MODEL_BASE_URL = "https://raw.githubusercontent.com/upscayl/upscayl/main/resources/models/"
 
+WM_MODELS_DIR = os.path.join(os.path.expanduser("~"), ".dragimage", "models")
+WM_LAMA_URL = "https://huggingface.co/Carve/LaMa-ONNX/resolve/main/lama_fp32.onnx"
+WM_DET_URL = "https://huggingface.co/monkt/paddleocr-onnx/resolve/main/detection/v3/det.onnx"
+WM_LAMA_PATH = os.path.join(WM_MODELS_DIR, "lama_fp32.onnx")
+WM_DET_PATH = os.path.join(WM_MODELS_DIR, "paddleocr_det_v3.onnx")
+WM_PAD = 8  # el borde difuminado de inpaint_regions (~50 %) cae sobre el fondo, no sobre la marca
+
 
 def get_upscayl_platform_key():
     if sys.platform == "win32":
@@ -727,7 +734,10 @@ def inpaint_regions(img, boxes, inpaint_fn):
         ww, wh = min(side, W), min(side, H)
         x0 = min(max(gx + gw // 2 - ww // 2, 0), W - ww)
         y0 = min(max(gy + gh // 2 - wh // 2, 0), H - wh)
-        m = mask[y0:y0 + wh, x0:x0 + ww]
+        # Solo la mascara de este grupo: otra caja dentro de la ventana se rellenaria de nuevo pegada al borde.
+        m = np.zeros((wh, ww), dtype=bool)
+        sy, sx = slice(max(gy - y0, 0), max(gy + gh - y0, 0)), slice(max(gx - x0, 0), max(gx + gw - x0, 0))
+        m[sy, sx] = mask[y0:y0 + wh, x0:x0 + ww][sy, sx]
         if not m.any():
             continue
         rgb = arr[y0:y0 + wh, x0:x0 + ww, :3]
@@ -754,22 +764,107 @@ def parse_job_options(req: dict, img_w: int, img_h: int):
         raise ValueError(f"Formato invalido: {fmt}")
     regions = []
     raw = req.get("regions")
-    for r in (raw if isinstance(raw, list) else [])[:64]:
+    for r in raw if isinstance(raw, list) else []:
+        if not isinstance(r, (list, tuple)):
+            continue
         try:
             x, y, w, h = (int(v) for v in r)
-        except (TypeError, ValueError):
+        except (TypeError, ValueError, OverflowError):
             continue
         x0, y0 = max(x, 0), max(y, 0)
         x1, y1 = min(x + w, img_w), min(y + h, img_h)
         if x1 > x0 and y1 > y0:
             regions.append((x0, y0, x1 - x0, y1 - y0))
-    return watermark, regions, fmt
+    return watermark, regions[:64], fmt
+
+
+def ensure_wm_models(job_id: str) -> bool:
+    try:
+        for url, path in ((WM_DET_URL, WM_DET_PATH), (WM_LAMA_URL, WM_LAMA_PATH)):
+            if not os.path.exists(path):
+                emit({"event": "progress", "id": job_id, "stage": "wm_download", "pct": 8})
+                _download_atomic(url, path)
+        return True
+    except Exception:
+        return False
+
+
+def _wm_session(cache: dict, key: str, path: str):
+    if key not in cache:
+        opts = ort.SessionOptions()
+        opts.intra_op_num_threads = hilos_cpu
+        opts.log_severity_level = 3
+        cache[key] = ort.InferenceSession(path, sess_options=opts, providers=["CPUExecutionProvider"])
+    return cache[key]
+
+
+def get_lama_fn(cache: dict):
+    sess = _wm_session(cache, "wm_lama", WM_LAMA_PATH)
+
+    def lama(rgb512, mask512):
+        image = (rgb512.astype(np.float32) / 255.0).transpose(2, 0, 1)[None]
+        mask = (mask512 > 0).astype(np.float32)[None, None]
+        out = sess.run(None, {"image": image, "mask": mask})[0][0].transpose(1, 2, 0)
+        return np.clip(np.rint(out), 0, 255).astype(np.uint8)  # Carve ya devuelve 0-255 (verificado)
+
+    return lama
+
+
+def detect_text_boxes(img: Image.Image, det_session) -> list:
+    """Cajas (x, y, w, h) de texto con el detector DB de PaddleOCR, en coordenadas de img."""
+    W, H = img.size
+    k = min(1.0, 960 / max(W, H))
+    w32, h32 = (max(32, int(round(v * k / 32)) * 32) for v in (W, H))
+    x = np.asarray(img.convert("RGB").resize((w32, h32), Image.BILINEAR), dtype=np.float32) / 255.0
+    x = ((x - (0.485, 0.456, 0.406)) / (0.229, 0.224, 0.225)).astype(np.float32).transpose(2, 0, 1)[None]
+    prob = det_session.run(None, {det_session.get_inputs()[0].name: x})[0][0, 0]
+    sx, sy = W / w32, H / h32
+    boxes = []
+    for sl in find_objects(nd_label(prob > 0.3)[0]):
+        y0, y1 = int(sl[0].start * sy), int(np.ceil(sl[0].stop * sy))
+        x0, x1 = int(sl[1].start * sx), int(np.ceil(sl[1].stop * sx))
+        w, h = x1 - x0, y1 - y0
+        if h >= 8:
+            # DB predice el nucleo encogido del texto: se expande como el "unclip" de PaddleOCR (ratio 1.5).
+            d = int(round(w * h * 1.5 / (2 * (w + h))))
+            boxes.append((max(x0 - d, 0), max(y0 - d, 0), min(x1 + d, W) - max(x0 - d, 0), min(y1 + d, H) - max(y0 - d, 0)))
+    return boxes
+
+
+def _pad_box(b, W, H):
+    x, y, w, h = b
+    x0, y0 = max(x - WM_PAD, 0), max(y - WM_PAD, 0)
+    return (x0, y0, min(x + w + WM_PAD, W) - x0, min(y + h + WM_PAD, H) - y0)
+
+
+def remove_watermark(img, watermark: str, regions: list, cache: dict, job_id: str):
+    if watermark != "auto" and not regions:
+        return img, ""
+    if not ensure_wm_models(job_id):
+        raise RuntimeError("Modelo de marca de agua no disponible: revisa tu conexion a internet")
+    boxes = list(regions)
+    if watermark == "auto":
+        boxes += detect_text_boxes(img, _wm_session(cache, "wm_det", WM_DET_PATH))
+    parts = [n for n, on in (("auto", watermark == "auto"), ("manual", bool(regions))) if on]
+    engine = "wm:" + "+".join(parts)
+    if not boxes:
+        return img, "wm:none"
+    W, H = img.size
+    return inpaint_regions(img, [_pad_box(b, W, H) for b in boxes], get_lama_fn(cache)), engine
+
+
+def load_input(path):
+    with Image.open(path) as raw:
+        out_dpi = resolve_output_dpi(raw.info)
+        img = ImageOps.exif_transpose(raw).convert("RGBA")
+    return img, out_dpi
 
 
 def run_worker():
     bajar_prioridad_windows()
     rembg_session = None
     sr_sessions = {}
+    wm_cache = {}
     emit({"event": "ready", "model": MODELO})
 
     for raw_line in sys.stdin:
@@ -806,16 +901,18 @@ def run_worker():
 
         t0 = time.time()
         try:
-            with Image.open(input_path) as raw:
-                out_dpi = resolve_output_dpi(raw.info)
-                img = ImageOps.exif_transpose(raw).convert("RGBA")
+            img, out_dpi = load_input(input_path)
+            watermark, regions, _fmt = parse_job_options(req, *img.size)
+            if watermark != "off" or regions:
+                emit({"event": "progress", "id": job_id, "stage": "watermark", "pct": 10})
+            img, wm_engine = remove_watermark(img, watermark, regions, wm_cache, job_id)
 
             has_input_alpha = bool(np.asarray(img.getchannel("A"), dtype=np.uint8).min() < 255)
 
             enh_engine = ""
             if enhance != "off":
                 pct_end = 65 if mode != "original" else 92
-                img, enh_engine = enhance_pil_image(img, enhance, sr_sessions, job_id, pct_start=15, pct_end=pct_end)
+                img, enh_engine = enhance_pil_image(img, enhance, sr_sessions, job_id, pct_start=20, pct_end=pct_end)
 
             if mode in ("white", "transparent"):
                 if rembg_session is None:
@@ -823,7 +920,7 @@ def run_worker():
                         "event": "progress",
                         "id": job_id,
                         "stage": "loading_model",
-                        "pct": 12 if enhance == "off" else 66,
+                        "pct": 15 if enhance == "off" else 66,
                     })
                     rembg_session = new_session(MODELO)
 
@@ -831,7 +928,7 @@ def run_worker():
                     "event": "progress",
                     "id": job_id,
                     "stage": "mask",
-                    "pct": 25 if enhance == "off" else 72,
+                    "pct": 30 if enhance == "off" else 72,
                 })
 
                 rgb_f = np.asarray(img.convert("RGB"), dtype=np.float32)
@@ -864,6 +961,8 @@ def run_worker():
                 resultado = img if has_input_alpha else img.convert("RGB")
                 engine = enh_engine if enhance != "off" else "original"
 
+            if wm_engine:
+                engine = f"{wm_engine}+{engine}"
             save_atomic_png(resultado, output_path, dpi=out_dpi)
             emit({
                 "event": "done",
@@ -891,6 +990,10 @@ def warmup_models():
     except Exception as exc:
         ok = False
         emit({"event": "warmup", "component": "upscayl", "ok": False, "error": str(exc)})
+    if not ensure_wm_models("warmup"):
+        ok = False
+        emit({"event": "warmup", "component": "watermark", "ok": False,
+              "error": "Modelo de marca de agua no disponible"})
     emit({"event": "warmup_done", "ok": ok})
     sys.exit(0 if ok else 1)
 

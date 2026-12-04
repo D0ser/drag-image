@@ -1,6 +1,8 @@
 import os
 import sys
+import tempfile
 import unittest
+from unittest import mock
 
 import numpy as np
 from PIL import Image
@@ -28,6 +30,11 @@ class ParseJobOptionsTest(unittest.TestCase):
         wm, regions, fmt = bw.parse_job_options(
             {"watermark": "AUTO", "format": "SVG", "regions": [[0, 0, 1, 1]] * 100}, 10, 10)
         self.assertEqual((wm, fmt, len(regions)), ("auto", "svg", 64))
+
+    def test_infinity_digit_string_and_cap_after_filter(self):
+        req = {"regions": [[float("inf"), 0, 5, 5], "1234"] + [[0, 0, 0, 0]] * 70 + [[1, 1, 2, 2]]}
+        _, regions, _ = bw.parse_job_options(req, 10, 10)
+        self.assertEqual(regions, [(1, 1, 2, 2)])
 
 
 def fake_fill(rgb, mask):  # pinta de rojo lo enmascarado
@@ -76,8 +83,72 @@ class InpaintRegionsTest(unittest.TestCase):
                            lambda r, m: (seen.append(int((m > 0).sum())), r)[1])
         self.assertTrue(seen and seen[0] > 0)
 
+    def test_window_only_inpaints_its_own_group(self):
+        masks = []
+        bw.inpaint_regions(Image.new("RGB", (1000, 100)), [(10, 40, 400, 20), (700, 40, 20, 20)],
+                           lambda r, m: (masks.append(m.copy()), r)[1])
+        # la ventana del primer grupo (x 0-832) contiene la caja de x=700 (col ~431 en 512) pero no debe tocarla
+        self.assertEqual(int(masks[0][:, 425:450].sum()), 0)
+
     def test_group_boxes_merges_close(self):
         self.assertEqual(len(bw.group_boxes([(0, 0, 10, 10), (15, 0, 10, 10), (200, 200, 5, 5)], pad=4, gap=8)), 2)
+
+
+class RemoveWatermarkTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp()
+
+    def test_missing_models_fail_cleanly(self):
+        with mock.patch.object(bw, "ensure_wm_models", return_value=False):
+            with self.assertRaisesRegex(RuntimeError, "Modelo de marca de agua no disponible"):
+                bw.remove_watermark(Image.new("RGB", (64, 64)), "auto", [], {}, "j")
+
+    def test_off_without_regions_is_noop(self):
+        img = Image.new("RGB", (64, 64), (1, 2, 3))
+        out, eng = bw.remove_watermark(img, "off", [], {}, "j")
+        self.assertIs(out, img); self.assertEqual(eng, "")
+
+    def test_exif_rotated_regions_use_transposed_coords(self):
+        p = os.path.join(self.tmp, "rot.jpg")
+        exif = Image.Exif(); exif[0x0112] = 6
+        Image.new("RGB", (200, 100)).save(p, exif=exif)
+        img, _ = bw.load_input(p)
+        self.assertEqual(img.size, (100, 200))
+        _, regions, _ = bw.parse_job_options({"regions": [[0, 150, 100, 50]]}, *img.size)
+        self.assertEqual(regions, [(0, 150, 100, 50)])
+
+    def test_manual_regions_padded_and_engine(self):
+        seen = {}
+        def fake_inpaint(img, boxes, fn):
+            seen["boxes"] = boxes
+            return img
+        with mock.patch.object(bw, "ensure_wm_models", return_value=True), \
+             mock.patch.object(bw, "get_lama_fn", return_value=None), \
+             mock.patch.object(bw, "inpaint_regions", side_effect=fake_inpaint):
+            _, eng = bw.remove_watermark(Image.new("RGB", (100, 100)), "off", [(2, 50, 10, 10)], {}, "j")
+        self.assertEqual(eng, "wm:manual")
+        self.assertEqual(seen["boxes"], [(0, 42, 20, 26)])
+
+    def test_detect_text_boxes_scales_back(self):
+        class FakeDet:
+            def get_inputs(self):
+                return [mock.Mock(name="x")]
+            def run(self, _, feed):
+                (x,) = feed.values()
+                _, _, h, w = x.shape
+                self.shape = (h, w)
+                p = np.zeros((1, 1, h, w), np.float32)
+                p[0, 0, 100:120, 200:400] = 0.9  # texto
+                p[0, 0, 300:303, 10:50] = 0.9    # ruido bajo 8 px
+                return [p]
+        det = FakeDet()
+        boxes = bw.detect_text_boxes(Image.new("RGB", (1920, 1080)), det)
+        self.assertEqual(det.shape, (544, 960))
+        self.assertEqual(len(boxes), 1)
+        x, y, w, h = boxes[0]
+        # nucleo ~(400, 198, 400, 40) expandido por el unclip d = 400*40*1.5/880 ~ 27
+        self.assertAlmostEqual(x, 373, delta=3); self.assertAlmostEqual(y, 171, delta=3)
+        self.assertAlmostEqual(w, 454, delta=4); self.assertAlmostEqual(h, 94, delta=4)
 
 
 if __name__ == "__main__":
