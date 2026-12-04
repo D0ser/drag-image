@@ -95,6 +95,10 @@ namespace DragImageHelper
             StdIn = Console.OpenStandardInput();
             StdOut = Console.OpenStandardOutput();
 
+#if DEBUG
+            int[] chk = ViewRectToImageRect(new Rectangle(10, 10, 20, 10), new Rectangle(0, 0, 100, 50), new Size(400, 200));
+            Debug.Assert(chk[0] == 40 && chk[1] == 40 && chk[2] == 80 && chk[3] == 40, "ViewRectToImageRect self-check");
+#endif
             Application.EnableVisualStyles();
             Application.SetCompatibleTextRenderingDefault(false);
             Application.ApplicationExit += delegate
@@ -2524,6 +2528,270 @@ namespace DragImageHelper
             }
         }
 
+        // --- Watermark region editor ---
+
+        // r and viewImageRect in view pixels (Y down). Returns [x,y,w,h] in original oriented pixels,
+        // clipped to the image; [0,0,0,0] if nothing is left.
+        private static int[] ViewRectToImageRect(Rectangle r, Rectangle viewImageRect, Size originalSize)
+        {
+            Rectangle c = Rectangle.Intersect(r, viewImageRect);
+            if (c.Width <= 0 || c.Height <= 0 || viewImageRect.Width <= 0 || viewImageRect.Height <= 0)
+            {
+                return new int[] { 0, 0, 0, 0 };
+            }
+            double sx = (double)originalSize.Width / viewImageRect.Width;
+            double sy = (double)originalSize.Height / viewImageRect.Height;
+            int x0 = (int)Math.Round((c.Left - viewImageRect.Left) * sx, MidpointRounding.AwayFromZero);
+            int y0 = (int)Math.Round((c.Top - viewImageRect.Top) * sy, MidpointRounding.AwayFromZero);
+            int x1 = (int)Math.Round((c.Right - viewImageRect.Left) * sx, MidpointRounding.AwayFromZero);
+            int y1 = (int)Math.Round((c.Bottom - viewImageRect.Top) * sy, MidpointRounding.AwayFromZero);
+            return new int[] { x0, y0, x1 - x0, y1 - y0 };
+        }
+
+        private static int ExifOrientation(Image img)
+        {
+            try
+            {
+                if (Array.IndexOf(img.PropertyIdList, 0x0112) < 0) return 1;
+                System.Drawing.Imaging.PropertyItem p = img.GetPropertyItem(0x0112);
+                if (p.Value == null || p.Value.Length < 2) return 1;
+                return BitConverter.ToUInt16(p.Value, 0);
+            }
+            catch (Exception)
+            {
+                return 1;
+            }
+        }
+
+        // Pixel size after EXIF orientation (what the worker sees after exif_transpose); Size.Empty on failure
+        private static Size OrientedPixelSize(string path)
+        {
+            try
+            {
+                byte[] bytes = File.ReadAllBytes(path);
+                using (MemoryStream ms = new MemoryStream(bytes))
+                using (Image img = Image.FromStream(ms, false, false))
+                {
+                    int o = ExifOrientation(img);
+                    return (o >= 5 && o <= 8) ? new Size(img.Height, img.Width) : img.Size;
+                }
+            }
+            catch (Exception)
+            {
+                return Size.Empty;
+            }
+        }
+
+        // In-memory copy (no file lock), rotated per EXIF so it matches OrientedPixelSize; null on failure
+        private static Bitmap LoadOrientedBitmap(string path)
+        {
+            try
+            {
+                byte[] bytes = File.ReadAllBytes(path);
+                using (MemoryStream ms = new MemoryStream(bytes))
+                using (Image img = Image.FromStream(ms))
+                {
+                    Bitmap bmp = new Bitmap(img);
+                    switch (ExifOrientation(img))
+                    {
+                        case 2: bmp.RotateFlip(RotateFlipType.RotateNoneFlipX); break;
+                        case 3: bmp.RotateFlip(RotateFlipType.Rotate180FlipNone); break;
+                        case 4: bmp.RotateFlip(RotateFlipType.Rotate180FlipX); break;
+                        case 5: bmp.RotateFlip(RotateFlipType.Rotate90FlipX); break;
+                        case 6: bmp.RotateFlip(RotateFlipType.Rotate90FlipNone); break;
+                        case 7: bmp.RotateFlip(RotateFlipType.Rotate270FlipX); break;
+                        case 8: bmp.RotateFlip(RotateFlipType.Rotate270FlipNone); break;
+                    }
+                    return bmp;
+                }
+            }
+            catch (Exception)
+            {
+                return null;
+            }
+        }
+
+        private sealed class WatermarkEditorForm : Form
+        {
+            private readonly PictureBox _view;
+            private readonly Size _originalSize;
+            private readonly List<int[]> _existing;
+            private readonly List<Rectangle> _newRects = new List<Rectangle>();
+            private Point _dragStart;
+            private bool _dragging;
+            private Rectangle _dragRect = Rectangle.Empty;
+
+            // Takes ownership of image (disposed with the form)
+            public WatermarkEditorForm(Image image, Size originalSize, List<int[]> existing)
+            {
+                _originalSize = originalSize;
+                _existing = existing;
+
+                this.Text = "Marcar marca de agua";
+                this.FormBorderStyle = FormBorderStyle.FixedDialog;
+                this.MaximizeBox = false;
+                this.MinimizeBox = false;
+                this.ShowInTaskbar = false;
+                this.TopMost = true;
+                this.StartPosition = FormStartPosition.CenterScreen;
+                this.ClientSize = new Size(600, 500);
+                this.BackColor = Color.FromArgb(22, 25, 34);
+                this.Font = new Font("Segoe UI", 9f, FontStyle.Regular);
+
+                _view = new PictureBox();
+                _view.Image = image;
+                _view.SizeMode = PictureBoxSizeMode.Zoom;
+                _view.BackColor = Color.FromArgb(14, 17, 26);
+                _view.Location = new Point(12, 12);
+                _view.Size = new Size(576, 432);
+                _view.Cursor = Cursors.Cross;
+                _view.MouseDown += OnViewMouseDown;
+                _view.MouseMove += OnViewMouseMove;
+                _view.MouseUp += OnViewMouseUp;
+                _view.Paint += OnViewPaint;
+
+                Label hint = new Label();
+                hint.Text = "Arrastra para marcar · clic en una marca nueva para quitarla";
+                hint.ForeColor = Color.FromArgb(204, 204, 204);
+                hint.AutoEllipsis = true;
+                hint.Location = new Point(12, 462);
+                hint.Size = new Size(340, 20);
+
+                Button cancelBtn = new Button();
+                cancelBtn.Text = "Cancelar";
+                cancelBtn.DialogResult = DialogResult.Cancel;
+                cancelBtn.Location = new Point(364, 456);
+                cancelBtn.Size = new Size(96, 30);
+                cancelBtn.UseVisualStyleBackColor = true;
+
+                // "Borrar marcas" = erase the watermarks: it confirms and runs the job
+                Button okBtn = new Button();
+                okBtn.Text = "Borrar marcas";
+                okBtn.DialogResult = DialogResult.OK;
+                okBtn.Location = new Point(468, 456);
+                okBtn.Size = new Size(120, 30);
+                okBtn.UseVisualStyleBackColor = true;
+
+                this.Controls.Add(_view);
+                this.Controls.Add(hint);
+                this.Controls.Add(cancelBtn);
+                this.Controls.Add(okBtn);
+                this.AcceptButton = okBtn;
+                this.CancelButton = cancelBtn;
+            }
+
+            // Same math as PictureBoxSizeMode.Zoom
+            private Rectangle ImageRect
+            {
+                get
+                {
+                    Image img = _view.Image;
+                    Size cs = _view.ClientSize;
+                    if (img == null || img.Width <= 0 || img.Height <= 0) return Rectangle.Empty;
+                    float ratio = Math.Min((float)cs.Width / img.Width, (float)cs.Height / img.Height);
+                    int w = (int)(img.Width * ratio);
+                    int h = (int)(img.Height * ratio);
+                    return new Rectangle((cs.Width - w) / 2, (cs.Height - h) / 2, w, h);
+                }
+            }
+
+            public List<int[]> NewRegions()
+            {
+                Rectangle ir = ImageRect;
+                List<int[]> result = new List<int[]>();
+                for (int i = 0; i < _newRects.Count; i++)
+                {
+                    int[] r = ViewRectToImageRect(_newRects[i], ir, _originalSize);
+                    if (r[2] > 0 && r[3] > 0) result.Add(r);
+                }
+                return result;
+            }
+
+            private void OnViewMouseDown(object sender, MouseEventArgs e)
+            {
+                if (e.Button != MouseButtons.Left) return;
+                _dragStart = e.Location;
+                _dragging = true;
+                _dragRect = Rectangle.Empty;
+            }
+
+            private void OnViewMouseMove(object sender, MouseEventArgs e)
+            {
+                if (!_dragging) return;
+                Rectangle r = Rectangle.FromLTRB(
+                    Math.Min(_dragStart.X, e.X), Math.Min(_dragStart.Y, e.Y),
+                    Math.Max(_dragStart.X, e.X), Math.Max(_dragStart.Y, e.Y));
+                _dragRect = Rectangle.Intersect(r, ImageRect);
+                _view.Invalidate();
+            }
+
+            private void OnViewMouseUp(object sender, MouseEventArgs e)
+            {
+                if (!_dragging) return;
+                if (_dragRect.Width >= 4 && _dragRect.Height >= 4)
+                {
+                    _newRects.Add(_dragRect);
+                }
+                else
+                {
+                    // Plain click removes a new rectangle; existing regions stay (regions only accumulate)
+                    for (int i = _newRects.Count - 1; i >= 0; i--)
+                    {
+                        if (_newRects[i].Contains(_dragStart))
+                        {
+                            _newRects.RemoveAt(i);
+                            break;
+                        }
+                    }
+                }
+                _dragging = false;
+                _dragRect = Rectangle.Empty;
+                _view.Invalidate();
+            }
+
+            private void OnViewPaint(object sender, PaintEventArgs e)
+            {
+                Rectangle ir = ImageRect;
+                if (ir.Width <= 0 || ir.Height <= 0 || _originalSize.Width <= 0 || _originalSize.Height <= 0) return;
+                double kx = (double)ir.Width / _originalSize.Width;
+                double ky = (double)ir.Height / _originalSize.Height;
+                // Existing regions are read-only: fainter fill, no outline
+                using (SolidBrush oldFill = new SolidBrush(Color.FromArgb(55, 255, 59, 48)))
+                {
+                    for (int i = 0; i < _existing.Count; i++)
+                    {
+                        int[] r = _existing[i];
+                        if (r == null || r.Length != 4) continue;
+                        e.Graphics.FillRectangle(oldFill,
+                            (float)(ir.X + r[0] * kx), (float)(ir.Y + r[1] * ky),
+                            (float)(r[2] * kx), (float)(r[3] * ky));
+                    }
+                }
+                using (SolidBrush fill = new SolidBrush(Color.FromArgb(90, 255, 59, 48)))
+                using (Pen pen = new Pen(Color.FromArgb(230, 255, 59, 48), 1f))
+                {
+                    List<Rectangle> rects = new List<Rectangle>(_newRects);
+                    if (_dragging && _dragRect.Width > 0 && _dragRect.Height > 0) rects.Add(_dragRect);
+                    for (int i = 0; i < rects.Count; i++)
+                    {
+                        e.Graphics.FillRectangle(fill, rects[i]);
+                        e.Graphics.DrawRectangle(pen, rects[i].X, rects[i].Y, rects[i].Width - 1, rects[i].Height - 1);
+                    }
+                }
+            }
+
+            protected override void Dispose(bool disposing)
+            {
+                if (disposing && _view != null && _view.Image != null)
+                {
+                    Image img = _view.Image;
+                    _view.Image = null;
+                    img.Dispose();
+                }
+                base.Dispose(disposing);
+            }
+        }
+
         // --- Always-On-Top Live-Acrylic Liquid Glass Floating Shelf ---
 
         private sealed class ShelfItem
@@ -2535,7 +2803,7 @@ namespace DragImageHelper
             public string ActiveEnhance = "off";
             public string ActiveWatermark = "off";
             public string ActiveFormat = "png";
-            // Manual watermark boxes [x,y,w,h] in original pixel coords (editor lands in Task 10)
+            // Manual watermark boxes [x,y,w,h] in EXIF-oriented original pixel coords
             public readonly List<int[]> Regions = new List<int[]>();
             // PNG thumbnail source when FilePath is an SVG
             public string PreviewPath;
@@ -3350,9 +3618,7 @@ namespace DragImageHelper
 
                 ToolStripMenuItem wmOffItem = new ToolStripMenuItem("Marca de agua: Off");
                 ToolStripMenuItem wmAutoItem = new ToolStripMenuItem("Marca de agua: Auto");
-                // Region editor lands in Task 10; disabled until then
                 ToolStripMenuItem markItem = new ToolStripMenuItem("Marcar marca de agua\u2026");
-                markItem.Enabled = false;
 
                 ToolStripMenuItem fmtPngItem = new ToolStripMenuItem("Formato: PNG");
                 ToolStripMenuItem fmtSvgItem = new ToolStripMenuItem("Formato: SVG");
@@ -3373,6 +3639,7 @@ namespace DragImageHelper
                 fmtPngItem.Click += delegate { StartProcessing(item, item.ActiveMode, item.ActiveEnhance, item.ActiveWatermark, "png"); };
                 fmtSvgItem.Click += delegate { StartProcessing(item, item.ActiveMode, item.ActiveEnhance, item.ActiveWatermark, "svg"); };
 
+                markItem.Click += delegate { OpenWatermarkEditor(item); };
                 removeItem.Click += delegate { RemoveItem(item); };
 
                 menu.Opening += delegate
@@ -3470,6 +3737,31 @@ namespace DragImageHelper
                 {
                     EnsureAnimTimerRunning();
                 }
+            }
+
+            private void OpenWatermarkEditor(ShelfItem item)
+            {
+                if (item == null || item.Disposed) return;
+                Size orig = OrientedPixelSize(item.OriginalFilePath);
+                // PreviewPath is the PNG render when FilePath is an SVG; GDI+ can't load the SVG itself
+                string shown = (!string.IsNullOrEmpty(item.PreviewPath) && File.Exists(item.PreviewPath)) ? item.PreviewPath : item.FilePath;
+                bool isSvg = string.Equals(Path.GetExtension(shown), ".svg", StringComparison.OrdinalIgnoreCase);
+                Bitmap bmp = (orig.Width > 0 && orig.Height > 0 && !isSvg) ? LoadOrientedBitmap(shown) : null;
+                if (bmp == null)
+                {
+                    SetStatusText("No se pudo abrir la imagen para marcar");
+                    return;
+                }
+                List<int[]> added;
+                using (WatermarkEditorForm editor = new WatermarkEditorForm(bmp, orig, new List<int[]>(item.Regions)))
+                {
+                    if (editor.ShowDialog(this) != DialogResult.OK) return;
+                    added = editor.NewRegions();
+                }
+                // Item may have been removed (e.g. host cleared the shelf) while the dialog was open
+                if (item.Disposed || added.Count == 0) return;
+                item.Regions.AddRange(added);
+                StartProcessing(item, item.ActiveMode, item.ActiveEnhance, item.ActiveWatermark, item.ActiveFormat);
             }
 
             private void StartProcessing(ShelfItem item, string targetBg, string targetEnhance, string targetWm, string targetFmt)
