@@ -75,6 +75,8 @@ namespace DragImageHelper
         private static readonly BgWorkerManager BgWorker = new BgWorkerManager();
         private static string CurrentBgMode = "original";
         private static string CurrentEnhanceMode = "off";
+        private static string CurrentWatermarkMode = "off";
+        private static string CurrentOutputFormat = "png";
         private static string CurrentShortcut = "Ctrl+Alt+D";
         private static uint CurrentHotKeyMods = MOD_CONTROL | MOD_ALT;
         private static uint CurrentHotKeyVk = VK_D;
@@ -266,6 +268,16 @@ namespace DragImageHelper
             return "off";
         }
 
+        internal static string NormalizeWatermarkMode(string mode)
+        {
+            return (mode != null && mode.Trim().ToLowerInvariant() == "auto") ? "auto" : "off";
+        }
+
+        internal static string NormalizeOutputFormat(string format)
+        {
+            return (format != null && format.Trim().ToLowerInvariant() == "svg") ? "svg" : "png";
+        }
+
         internal static string NormalizeThemeMode(string mode)
         {
             if (string.IsNullOrEmpty(mode))
@@ -343,6 +355,36 @@ namespace DragImageHelper
                 Dictionary<string, object> evt = new Dictionary<string, object>();
                 evt["type"] = "ENHANCE_MODE_CHANGED";
                 evt["enhanceMode"] = NormalizeEnhanceMode(mode);
+                SendResponse(evt);
+            }
+            catch (Exception)
+            {
+                // Ignore if stdout pipe is closed
+            }
+        }
+
+        private static void NotifyChromeWatermarkModeChanged(string mode)
+        {
+            try
+            {
+                Dictionary<string, object> evt = new Dictionary<string, object>();
+                evt["type"] = "WATERMARK_MODE_CHANGED";
+                evt["watermarkMode"] = NormalizeWatermarkMode(mode);
+                SendResponse(evt);
+            }
+            catch (Exception)
+            {
+                // Ignore if stdout pipe is closed
+            }
+        }
+
+        private static void NotifyChromeOutputFormatChanged(string format)
+        {
+            try
+            {
+                Dictionary<string, object> evt = new Dictionary<string, object>();
+                evt["type"] = "OUTPUT_FORMAT_CHANGED";
+                evt["outputFormat"] = NormalizeOutputFormat(format);
                 SendResponse(evt);
             }
             catch (Exception)
@@ -545,6 +587,11 @@ namespace DragImageHelper
             public string OutputPath;
             public string Mode;
             public string EnhanceMode;
+            public string WatermarkMode;
+            public List<int[]> Regions;
+            public string OutputFormat;
+            // PNG preview the worker writes next to an SVG output
+            public string PreviewPath;
             public volatile bool Cancelled;
             public DateTime StartedUtc;
             public Action OnStart;
@@ -751,6 +798,9 @@ namespace DragImageHelper
                     req["output"] = job.OutputPath;
                     req["mode"] = job.Mode;
                     req["enhance"] = string.IsNullOrEmpty(job.EnhanceMode) ? "off" : job.EnhanceMode;
+                    req["watermark"] = NormalizeWatermarkMode(job.WatermarkMode);
+                    req["regions"] = job.Regions ?? new List<int[]>();
+                    req["format"] = NormalizeOutputFormat(job.OutputFormat);
                     string jsonLine = Json.Serialize(req);
                     _stdinWriter.WriteLine(jsonLine);
                     _lastActivityUtc = DateTime.UtcNow;
@@ -817,6 +867,7 @@ namespace DragImageHelper
                                 bool ok = GetBool(evt, "ok", false);
                                 string output = GetString(evt, "output");
                                 string err = GetString(evt, "error");
+                                job.PreviewPath = GetString(evt, "preview");
                                 object elapsedObj;
                                 if (ok && evt.TryGetValue("elapsed", out elapsedObj) && elapsedObj != null)
                                 {
@@ -930,6 +981,8 @@ namespace DragImageHelper
                     pong["version"] = "2.0.0";
                     pong["bgMode"] = CurrentBgMode;
                     pong["enhanceMode"] = CurrentEnhanceMode;
+                    pong["watermarkMode"] = CurrentWatermarkMode;
+                    pong["outputFormat"] = CurrentOutputFormat;
                     pong["pythonInstalled"] = pyOk;
                     pong["bgAvailable"] = depsOk;
                     pong["hotKeyRegistered"] = (Shelf != null && Shelf.HotKeyRegistered);
@@ -1088,6 +1141,46 @@ namespace DragImageHelper
                     return;
                 }
 
+                if (msgType == "SET_WATERMARK_MODE")
+                {
+                    string wm = NormalizeWatermarkMode(GetString(msg, "watermarkMode"));
+                    CurrentWatermarkMode = wm;
+                    if (Shelf != null && !Shelf.IsDisposed && Shelf.IsHandleCreated)
+                    {
+                        Shelf.BeginInvoke(new MethodInvoker(delegate
+                        {
+                            Shelf.SetWatermarkModeFromHost(wm);
+                        }));
+                    }
+                    Dictionary<string, object> wmRes = new Dictionary<string, object>();
+                    wmRes["ok"] = true;
+                    wmRes["type"] = "WATERMARK_MODE_SET";
+                    wmRes["id"] = reqId;
+                    wmRes["watermarkMode"] = wm;
+                    SendResponse(wmRes);
+                    return;
+                }
+
+                if (msgType == "SET_OUTPUT_FORMAT")
+                {
+                    string fmt = NormalizeOutputFormat(GetString(msg, "outputFormat"));
+                    CurrentOutputFormat = fmt;
+                    if (Shelf != null && !Shelf.IsDisposed && Shelf.IsHandleCreated)
+                    {
+                        Shelf.BeginInvoke(new MethodInvoker(delegate
+                        {
+                            Shelf.SetOutputFormatFromHost(fmt);
+                        }));
+                    }
+                    Dictionary<string, object> fmtRes = new Dictionary<string, object>();
+                    fmtRes["ok"] = true;
+                    fmtRes["type"] = "OUTPUT_FORMAT_SET";
+                    fmtRes["id"] = reqId;
+                    fmtRes["outputFormat"] = fmt;
+                    SendResponse(fmtRes);
+                    return;
+                }
+
                 if (msgType == "STAGE_FILE")
                 {
                     string filename = GetString(msg, "filename");
@@ -1096,6 +1189,10 @@ namespace DragImageHelper
                     string reqEnhance = GetString(msg, "enhanceMode");
                     string effectiveMode = string.IsNullOrEmpty(reqMode) ? CurrentBgMode : NormalizeBgMode(reqMode);
                     string effectiveEnhance = string.IsNullOrEmpty(reqEnhance) ? CurrentEnhanceMode : NormalizeEnhanceMode(reqEnhance);
+                    string reqWm = GetString(msg, "watermarkMode");
+                    string reqFmt = GetString(msg, "outputFormat");
+                    string effectiveWm = string.IsNullOrEmpty(reqWm) ? CurrentWatermarkMode : NormalizeWatermarkMode(reqWm);
+                    string effectiveFmt = string.IsNullOrEmpty(reqFmt) ? CurrentOutputFormat : NormalizeOutputFormat(reqFmt);
                     bool addToShelf = GetBool(msg, "addToShelf", true);
                     bool showShelf = GetBool(msg, "showShelf", false);
                     int? x = GetNullableInt(msg, "x");
@@ -1109,7 +1206,7 @@ namespace DragImageHelper
                         {
                             if (addToShelf)
                             {
-                                Shelf.AddFile(stagedPath, effectiveMode, effectiveEnhance);
+                                Shelf.AddFile(stagedPath, effectiveMode, effectiveEnhance, effectiveWm, effectiveFmt);
                             }
                             if (showShelf)
                             {
@@ -1125,7 +1222,9 @@ namespace DragImageHelper
                     staged["path"] = stagedPath;
                     staged["bgMode"] = effectiveMode;
                     staged["enhanceMode"] = effectiveEnhance;
-                    staged["processing"] = (effectiveMode != "original" || effectiveEnhance != "off") && IsBgAvailable();
+                    staged["watermarkMode"] = effectiveWm;
+                    staged["outputFormat"] = effectiveFmt;
+                    staged["processing"] = (effectiveMode != "original" || effectiveEnhance != "off" || effectiveWm != "off" || effectiveFmt != "png") && IsBgAvailable();
                     SendResponse(staged);
                     return;
                 }
@@ -1590,13 +1689,21 @@ namespace DragImageHelper
             private static readonly string[] BgModes = new string[] { "original", "white", "transparent" };
             private static readonly string[] EnhLabels = new string[] { "Off", "1x", "2x", "4x" };
             private static readonly string[] EnhModes = new string[] { "off", "1x", "2x", "4x" };
+            private static readonly string[] WmLabels = new string[] { "Marca Off", "Marca Auto" };
+            private static readonly string[] WmModes = new string[] { "off", "auto" };
+            private static readonly string[] FmtLabels = new string[] { "PNG", "SVG" };
+            private static readonly string[] FmtModes = new string[] { "png", "svg" };
 
             private int _hoverRow = -1;
             private int _hoverIndex = -1;
             public string SelectedMode = "original";
             public string SelectedEnhance = "off";
+            public string SelectedWatermark = "off";
+            public string SelectedFormat = "png";
             public event Action<string> ModeSelected;
             public event Action<string> EnhanceSelected;
+            public event Action<string> WatermarkSelected;
+            public event Action<string> FormatSelected;
 
             public GlassModeBar()
             {
@@ -1609,7 +1716,7 @@ namespace DragImageHelper
                 );
                 this.BackColor = Color.Transparent;
                 this.Dock = DockStyle.Top;
-                this.Height = 68;
+                this.Height = 98;
                 this.Cursor = Cursors.Hand;
                 this.TabStop = false;
             }
@@ -1645,8 +1752,34 @@ namespace DragImageHelper
                 return new RectangleF(cap.X + 3f + (index * segW), cap.Y + 3f, segW, cap.Height - 6f);
             }
 
+            // side 0 = watermark capsule (row 2), side 1 = format capsule (row 3)
+            private RectangleF GetHalfCapsuleRect(int side)
+            {
+                float half = Math.Max(60f, (this.Width - 32f) / 2f);
+                return new RectangleF(12f + (side * (half + 8f)), 66f, half, 25f);
+            }
+
+            private RectangleF GetHalfSegmentRect(int side, int index)
+            {
+                RectangleF cap = GetHalfCapsuleRect(side);
+                float segW = (cap.Width - 6f) / 2f;
+                return new RectangleF(cap.X + 3f + (index * segW), cap.Y + 3f, segW, cap.Height - 6f);
+            }
+
             private void HitTest(Point pt, out int row, out int index)
             {
+                for (int side = 0; side < 2; side++)
+                {
+                    for (int i = 0; i < 2; i++)
+                    {
+                        if (GetHalfSegmentRect(side, i).Contains(pt))
+                        {
+                            row = 2 + side;
+                            index = i;
+                            return;
+                        }
+                    }
+                }
                 for (int i = 0; i < 3; i++)
                 {
                     if (GetBgSegmentRect(i).Contains(pt))
@@ -1719,6 +1852,24 @@ namespace DragImageHelper
                         if (EnhanceSelected != null)
                         {
                             EnhanceSelected(enh);
+                        }
+                    }
+                    else if (row == 2 && hit >= 0 && hit < WmModes.Length)
+                    {
+                        SelectedWatermark = WmModes[hit];
+                        this.Invalidate();
+                        if (WatermarkSelected != null)
+                        {
+                            WatermarkSelected(SelectedWatermark);
+                        }
+                    }
+                    else if (row == 3 && hit >= 0 && hit < FmtModes.Length)
+                    {
+                        SelectedFormat = FmtModes[hit];
+                        this.Invalidate();
+                        if (FormatSelected != null)
+                        {
+                            FormatSelected(SelectedFormat);
                         }
                     }
                 }
@@ -1870,6 +2021,59 @@ namespace DragImageHelper
                         using (Brush tb = new SolidBrush(textCol))
                         {
                             g.DrawString(EnhLabels[i], enhFont, tb, seg, sf);
+                        }
+                    }
+
+                    for (int side = 0; side < 2; side++)
+                    {
+                        RectangleF halfCap = GetHalfCapsuleRect(side);
+                        using (GraphicsPath halfPath = CreateRoundedRect(halfCap, 12.5f))
+                        {
+                            using (Brush capBg = new SolidBrush(capBgColor))
+                            {
+                                g.FillPath(capBg, halfPath);
+                            }
+                            DrawDiagonalGlassBorder(g, halfPath, halfCap, 110, 22, 58);
+                        }
+                        string[] labels = side == 0 ? WmLabels : FmtLabels;
+                        string[] modes = side == 0 ? WmModes : FmtModes;
+                        string selected = side == 0 ? SelectedWatermark : SelectedFormat;
+                        for (int i = 0; i < 2; i++)
+                        {
+                            RectangleF seg = GetHalfSegmentRect(side, i);
+                            bool active = string.Equals(selected, modes[i], StringComparison.OrdinalIgnoreCase);
+                            bool hovered = (_hoverRow == 2 + side && _hoverIndex == i);
+                            if (active)
+                            {
+                                using (GraphicsPath segPath = CreateRoundedRect(seg, 9.5f))
+                                {
+                                    using (LinearGradientBrush activeBg = new LinearGradientBrush(
+                                        seg,
+                                        Color.FromArgb(230, 32, 148, 255),
+                                        Color.FromArgb(205, 10, 132, 255),
+                                        90f))
+                                    {
+                                        g.FillPath(activeBg, segPath);
+                                    }
+                                    DrawDiagonalGlassBorder(g, segPath, seg, 195, 65, 125);
+                                }
+                            }
+                            else if (hovered)
+                            {
+                                using (GraphicsPath segPath = CreateRoundedRect(seg, 9.5f))
+                                using (Brush hoverBg = new SolidBrush(light ? Color.FromArgb(22, 15, 23, 42) : Color.FromArgb(30, 255, 255, 255)))
+                                {
+                                    g.FillPath(hoverBg, segPath);
+                                }
+                            }
+                            Color textCol = active
+                                ? Color.White
+                                : (hovered ? (light ? Color.FromArgb(15, 23, 42) : Color.FromArgb(248, 250, 252))
+                                           : (light ? Color.FromArgb(71, 85, 105) : Color.FromArgb(190, 200, 216)));
+                            using (Brush tb = new SolidBrush(textCol))
+                            {
+                                g.DrawString(labels[i], enhFont, tb, seg, sf);
+                            }
                         }
                     }
                 }
@@ -2329,6 +2533,13 @@ namespace DragImageHelper
             public readonly Dictionary<string, string> CachedOutputs = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
             public string ActiveMode = "original";
             public string ActiveEnhance = "off";
+            public string ActiveWatermark = "off";
+            public string ActiveFormat = "png";
+            // Manual watermark boxes [x,y,w,h] in original pixel coords (editor lands in Task 10)
+            public readonly List<int[]> Regions = new List<int[]>();
+            // PNG thumbnail source when FilePath is an SVG
+            public string PreviewPath;
+            public readonly Dictionary<string, string> CachedPreviews = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
             public GlassCard CardPanel;
             public BgJob ActiveJob;
             public bool Disposed;
@@ -2371,7 +2582,7 @@ namespace DragImageHelper
                 this.ShowInTaskbar = false;
                 this.TopMost = true;
                 this.StartPosition = FormStartPosition.Manual;
-                this.Size = new Size(356, 358);
+                this.Size = new Size(356, 388);
                 this.DoubleBuffered = true;
                 this.BackColor = GetThemeSurfaceColor();
                 this.Padding = new Padding(1);
@@ -2381,6 +2592,8 @@ namespace DragImageHelper
                 _modeBar = new GlassModeBar();
                 _modeBar.SelectedMode = CurrentBgMode;
                 _modeBar.SelectedEnhance = CurrentEnhanceMode;
+                _modeBar.SelectedWatermark = CurrentWatermarkMode;
+                _modeBar.SelectedFormat = CurrentOutputFormat;
                 _modeBar.ModeSelected += delegate(string mode)
                 {
                     CurrentBgMode = NormalizeBgMode(mode);
@@ -2395,6 +2608,22 @@ namespace DragImageHelper
                     _modeBar.SelectedEnhance = CurrentEnhanceMode;
                     _modeBar.Invalidate();
                     NotifyChromeEnhanceModeChanged(CurrentEnhanceMode);
+                    UpdateModeHint();
+                };
+                _modeBar.WatermarkSelected += delegate(string wm)
+                {
+                    CurrentWatermarkMode = NormalizeWatermarkMode(wm);
+                    _modeBar.SelectedWatermark = CurrentWatermarkMode;
+                    _modeBar.Invalidate();
+                    NotifyChromeWatermarkModeChanged(CurrentWatermarkMode);
+                    UpdateModeHint();
+                };
+                _modeBar.FormatSelected += delegate(string fmt)
+                {
+                    CurrentOutputFormat = NormalizeOutputFormat(fmt);
+                    _modeBar.SelectedFormat = CurrentOutputFormat;
+                    _modeBar.Invalidate();
+                    NotifyChromeOutputFormatChanged(CurrentOutputFormat);
                     UpdateModeHint();
                 };
 
@@ -2510,35 +2739,58 @@ namespace DragImageHelper
                 UpdateModeHint();
             }
 
+            public void SetWatermarkModeFromHost(string mode)
+            {
+                _modeBar.SelectedWatermark = NormalizeWatermarkMode(mode);
+                _modeBar.Invalidate();
+                UpdateModeHint();
+            }
+
+            public void SetOutputFormatFromHost(string format)
+            {
+                _modeBar.SelectedFormat = NormalizeOutputFormat(format);
+                _modeBar.Invalidate();
+                UpdateModeHint();
+            }
+
             private void UpdateModeHint()
             {
                 if (HasActiveJobs())
                 {
                     return;
                 }
-                bool needAi = (CurrentBgMode != "original") || (CurrentEnhanceMode != "off");
+                bool needAi = (CurrentBgMode != "original") || (CurrentEnhanceMode != "off") ||
+                    (CurrentWatermarkMode != "off") || (CurrentOutputFormat != "png");
                 if (needAi && !IsBgAvailable())
                 {
                     SetStatusText("Python/ONNX no detectado; usando Original");
                     return;
                 }
 
+                string extra = string.Empty;
+                if (CurrentWatermarkMode != "off") extra += " + Marca";
+                if (CurrentOutputFormat == "svg") extra += " + SVG";
+
                 string enhText = CurrentEnhanceMode != "off" ? CurrentEnhanceMode.ToUpperInvariant() : string.Empty;
                 if (CurrentBgMode == "white")
                 {
-                    SetStatusText(string.IsNullOrEmpty(enhText)
+                    SetStatusText((string.IsNullOrEmpty(enhText)
                         ? "Modo: Fondo blanco automatico (rembg)"
-                        : string.Format("Modo: Blanco + Mejorar {0} (IA)", enhText));
+                        : string.Format("Modo: Blanco + Mejorar {0} (IA)", enhText)) + extra);
                 }
                 else if (CurrentBgMode == "transparent")
                 {
-                    SetStatusText(string.IsNullOrEmpty(enhText)
+                    SetStatusText((string.IsNullOrEmpty(enhText)
                         ? "Modo: Sin fondo PNG transparente (rembg)"
-                        : string.Format("Modo: Sin fondo + Mejorar {0} (IA)", enhText));
+                        : string.Format("Modo: Sin fondo + Mejorar {0} (IA)", enhText)) + extra);
                 }
                 else if (!string.IsNullOrEmpty(enhText))
                 {
-                    SetStatusText(string.Format("Modo: Mejorar calidad {0} (IA)", enhText));
+                    SetStatusText(string.Format("Modo: Mejorar calidad {0} (IA)", enhText) + extra);
+                }
+                else if (!string.IsNullOrEmpty(extra))
+                {
+                    SetStatusText("Modo: Original" + extra);
                 }
                 else
                 {
@@ -2602,7 +2854,8 @@ namespace DragImageHelper
                         card.Progress = Math.Min(0.94f, Math.Max(card.Progress, nextProg));
                         if (card.Progress >= 0.22f &&
                             card.StageLabel != "Cargando IA..." &&
-                            card.StageLabel != "Descargando..." &&
+                            !card.StageLabel.StartsWith("Descargando") &&
+                            !card.StageLabel.StartsWith("Marca") &&
                             !card.StageLabel.StartsWith("HD"))
                         {
                             card.StageLabel = string.Format("{0}%", (int)Math.Round(card.Progress * 100f));
@@ -2934,10 +3187,10 @@ namespace DragImageHelper
 
             public void AddFile(string filePath)
             {
-                AddFile(filePath, CurrentBgMode, CurrentEnhanceMode);
+                AddFile(filePath, CurrentBgMode, CurrentEnhanceMode, CurrentWatermarkMode, CurrentOutputFormat);
             }
 
-            public void AddFile(string filePath, string requestedBg, string requestedEnhance)
+            public void AddFile(string filePath, string requestedBg, string requestedEnhance, string requestedWm, string requestedFmt)
             {
                 if (string.IsNullOrEmpty(filePath) || !File.Exists(filePath))
                 {
@@ -2995,11 +3248,13 @@ namespace DragImageHelper
 
                 string effectiveBg = NormalizeBgMode(requestedBg);
                 string effectiveEnhance = NormalizeEnhanceMode(requestedEnhance);
-                if (effectiveBg != "original" || effectiveEnhance != "off")
+                string effectiveWm = NormalizeWatermarkMode(requestedWm);
+                string effectiveFmt = NormalizeOutputFormat(requestedFmt);
+                if (effectiveBg != "original" || effectiveEnhance != "off" || effectiveWm != "off" || effectiveFmt != "png")
                 {
                     if (IsBgAvailable())
                     {
-                        StartProcessing(item, effectiveBg, effectiveEnhance);
+                        StartProcessing(item, effectiveBg, effectiveEnhance, effectiveWm, effectiveFmt);
                     }
                     else
                     {
@@ -3008,11 +3263,13 @@ namespace DragImageHelper
                 }
             }
 
-            private static string BuildModeBadge(string bg, string enh)
+            private static string BuildModeBadge(string bg, string enh, string fmt)
             {
+                bool svg = fmt == "svg";
                 string b = string.Empty;
-                if (bg == "transparent") b = "PNG";
-                else if (bg == "white") b = "BLANCO";
+                if (bg == "transparent") b = svg ? "SVG" : "PNG";
+                else if (bg == "white") b = svg ? "BLANCO SVG" : "BLANCO";
+                else if (svg) b = "SVG";
 
                 if (!string.IsNullOrEmpty(enh) && enh != "off")
                 {
@@ -3022,7 +3279,29 @@ namespace DragImageHelper
                 return b;
             }
 
-            private static string BuildOutputFileName(string originalPath, string bg, string enh)
+            // Deterministic "x,y,w,h;x,y,w,h" so equal regions hit the same cache entry
+            private static string RegionsKey(List<int[]> regions)
+            {
+                StringBuilder sb = new StringBuilder();
+                for (int i = 0; i < regions.Count; i++)
+                {
+                    if (i > 0) sb.Append(';');
+                    int[] r = regions[i];
+                    for (int j = 0; j < r.Length; j++)
+                    {
+                        if (j > 0) sb.Append(',');
+                        sb.Append(r[j]);
+                    }
+                }
+                return sb.ToString();
+            }
+
+            private static string BuildCacheKey(string bg, string enh, string wm, string fmt, List<int[]> regions)
+            {
+                return bg + "|" + enh + "|" + wm + "|" + fmt + "|" + RegionsKey(regions);
+            }
+
+            private static string BuildOutputFileName(string originalPath, string bg, string enh, string wm, string fmt, bool hasRegions)
             {
                 string baseName = Path.GetFileNameWithoutExtension(originalPath);
                 if (string.IsNullOrEmpty(baseName))
@@ -3030,6 +3309,10 @@ namespace DragImageHelper
                     baseName = "imagen";
                 }
                 StringBuilder sb = new StringBuilder(baseName);
+                if (wm != "off" || hasRegions)
+                {
+                    sb.Append("_limpia");
+                }
                 if (bg == "white")
                 {
                     sb.Append("_blanco");
@@ -3043,7 +3326,7 @@ namespace DragImageHelper
                     sb.Append("_");
                     sb.Append(enh);
                 }
-                sb.Append(".png");
+                sb.Append(fmt == "svg" ? "_vector.svg" : ".png");
                 return sb.ToString();
             }
 
@@ -3065,16 +3348,30 @@ namespace DragImageHelper
                 ToolStripMenuItem enh2xItem = new ToolStripMenuItem("Mejorar: 2x (HD)");
                 ToolStripMenuItem enh4xItem = new ToolStripMenuItem("Mejorar: 4x (Ultra HD)");
 
+                ToolStripMenuItem wmOffItem = new ToolStripMenuItem("Marca de agua: Off");
+                ToolStripMenuItem wmAutoItem = new ToolStripMenuItem("Marca de agua: Auto");
+                // Region editor lands in Task 10; disabled until then
+                ToolStripMenuItem markItem = new ToolStripMenuItem("Marcar marca de agua\u2026");
+                markItem.Enabled = false;
+
+                ToolStripMenuItem fmtPngItem = new ToolStripMenuItem("Formato: PNG");
+                ToolStripMenuItem fmtSvgItem = new ToolStripMenuItem("Formato: SVG");
+
                 ToolStripMenuItem removeItem = new ToolStripMenuItem("Quitar del estante");
 
-                origItem.Click += delegate { StartProcessing(item, "original", item.ActiveEnhance); };
-                whiteItem.Click += delegate { StartProcessing(item, "white", item.ActiveEnhance); };
-                transItem.Click += delegate { StartProcessing(item, "transparent", item.ActiveEnhance); };
+                origItem.Click += delegate { StartProcessing(item, "original", item.ActiveEnhance, item.ActiveWatermark, item.ActiveFormat); };
+                whiteItem.Click += delegate { StartProcessing(item, "white", item.ActiveEnhance, item.ActiveWatermark, item.ActiveFormat); };
+                transItem.Click += delegate { StartProcessing(item, "transparent", item.ActiveEnhance, item.ActiveWatermark, item.ActiveFormat); };
 
-                enhOffItem.Click += delegate { StartProcessing(item, item.ActiveMode, "off"); };
-                enh1xItem.Click += delegate { StartProcessing(item, item.ActiveMode, "1x"); };
-                enh2xItem.Click += delegate { StartProcessing(item, item.ActiveMode, "2x"); };
-                enh4xItem.Click += delegate { StartProcessing(item, item.ActiveMode, "4x"); };
+                enhOffItem.Click += delegate { StartProcessing(item, item.ActiveMode, "off", item.ActiveWatermark, item.ActiveFormat); };
+                enh1xItem.Click += delegate { StartProcessing(item, item.ActiveMode, "1x", item.ActiveWatermark, item.ActiveFormat); };
+                enh2xItem.Click += delegate { StartProcessing(item, item.ActiveMode, "2x", item.ActiveWatermark, item.ActiveFormat); };
+                enh4xItem.Click += delegate { StartProcessing(item, item.ActiveMode, "4x", item.ActiveWatermark, item.ActiveFormat); };
+
+                wmOffItem.Click += delegate { StartProcessing(item, item.ActiveMode, item.ActiveEnhance, "off", item.ActiveFormat); };
+                wmAutoItem.Click += delegate { StartProcessing(item, item.ActiveMode, item.ActiveEnhance, "auto", item.ActiveFormat); };
+                fmtPngItem.Click += delegate { StartProcessing(item, item.ActiveMode, item.ActiveEnhance, item.ActiveWatermark, "png"); };
+                fmtSvgItem.Click += delegate { StartProcessing(item, item.ActiveMode, item.ActiveEnhance, item.ActiveWatermark, "svg"); };
 
                 removeItem.Click += delegate { RemoveItem(item); };
 
@@ -3084,16 +3381,23 @@ namespace DragImageHelper
                     origItem.Checked = (item.ActiveMode == "original");
                     whiteItem.Checked = (item.ActiveMode == "white");
                     transItem.Checked = (item.ActiveMode == "transparent");
-                    whiteItem.Enabled = avail || item.CachedOutputs.ContainsKey("white|" + item.ActiveEnhance);
-                    transItem.Enabled = avail || item.CachedOutputs.ContainsKey("transparent|" + item.ActiveEnhance);
+                    whiteItem.Enabled = avail || IsCached(item, "white", item.ActiveEnhance, item.ActiveWatermark, item.ActiveFormat);
+                    transItem.Enabled = avail || IsCached(item, "transparent", item.ActiveEnhance, item.ActiveWatermark, item.ActiveFormat);
 
                     enhOffItem.Checked = (item.ActiveEnhance == "off");
                     enh1xItem.Checked = (item.ActiveEnhance == "1x");
                     enh2xItem.Checked = (item.ActiveEnhance == "2x");
                     enh4xItem.Checked = (item.ActiveEnhance == "4x");
-                    enh1xItem.Enabled = avail || item.CachedOutputs.ContainsKey(item.ActiveMode + "|1x");
-                    enh2xItem.Enabled = avail || item.CachedOutputs.ContainsKey(item.ActiveMode + "|2x");
-                    enh4xItem.Enabled = avail || item.CachedOutputs.ContainsKey(item.ActiveMode + "|4x");
+                    enh1xItem.Enabled = avail || IsCached(item, item.ActiveMode, "1x", item.ActiveWatermark, item.ActiveFormat);
+                    enh2xItem.Enabled = avail || IsCached(item, item.ActiveMode, "2x", item.ActiveWatermark, item.ActiveFormat);
+                    enh4xItem.Enabled = avail || IsCached(item, item.ActiveMode, "4x", item.ActiveWatermark, item.ActiveFormat);
+
+                    wmOffItem.Checked = (item.ActiveWatermark == "off");
+                    wmAutoItem.Checked = (item.ActiveWatermark == "auto");
+                    wmAutoItem.Enabled = avail || IsCached(item, item.ActiveMode, item.ActiveEnhance, "auto", item.ActiveFormat);
+                    fmtPngItem.Checked = (item.ActiveFormat == "png");
+                    fmtSvgItem.Checked = (item.ActiveFormat == "svg");
+                    fmtSvgItem.Enabled = avail || IsCached(item, item.ActiveMode, item.ActiveEnhance, item.ActiveWatermark, "svg");
                 };
 
                 menu.Items.Add(origItem);
@@ -3105,8 +3409,20 @@ namespace DragImageHelper
                 menu.Items.Add(enh2xItem);
                 menu.Items.Add(enh4xItem);
                 menu.Items.Add(new ToolStripSeparator());
+                menu.Items.Add(wmOffItem);
+                menu.Items.Add(wmAutoItem);
+                menu.Items.Add(markItem);
+                menu.Items.Add(new ToolStripSeparator());
+                menu.Items.Add(fmtPngItem);
+                menu.Items.Add(fmtSvgItem);
+                menu.Items.Add(new ToolStripSeparator());
                 menu.Items.Add(removeItem);
                 return menu;
+            }
+
+            private static bool IsCached(ShelfItem item, string bg, string enh, string wm, string fmt)
+            {
+                return item.CachedOutputs.ContainsKey(BuildCacheKey(bg, enh, wm, fmt, item.Regions));
             }
 
             private void SwitchItemToFile(
@@ -3114,6 +3430,9 @@ namespace DragImageHelper
                 string filePath,
                 string mode,
                 string enhance,
+                string watermark,
+                string format,
+                string previewPath,
                 string badge,
                 bool checkerboard,
                 bool flashDone)
@@ -3126,6 +3445,9 @@ namespace DragImageHelper
                 item.FilePath = filePath;
                 item.ActiveMode = mode;
                 item.ActiveEnhance = enhance;
+                item.ActiveWatermark = watermark;
+                item.ActiveFormat = format;
+                item.PreviewPath = previewPath;
                 card.IsQueued = false;
                 card.IsProcessing = false;
                 card.Progress = 0f;
@@ -3136,7 +3458,8 @@ namespace DragImageHelper
                 card.DoneFlash = flashDone ? 1.0f : 0f;
 
                 Image oldThumb = card.Thumbnail;
-                card.Thumbnail = LoadThumbnail(filePath);
+                bool hasPreview = !string.IsNullOrEmpty(previewPath) && File.Exists(previewPath);
+                card.Thumbnail = LoadThumbnail(hasPreview ? previewPath : filePath);
                 if (oldThumb != null)
                 {
                     oldThumb.Dispose();
@@ -3149,7 +3472,7 @@ namespace DragImageHelper
                 }
             }
 
-            private void StartProcessing(ShelfItem item, string targetBg, string targetEnhance)
+            private void StartProcessing(ShelfItem item, string targetBg, string targetEnhance, string targetWm, string targetFmt)
             {
                 if (item == null || item.Disposed)
                 {
@@ -3158,26 +3481,31 @@ namespace DragImageHelper
 
                 string bg = NormalizeBgMode(targetBg);
                 string enh = NormalizeEnhanceMode(targetEnhance);
+                string wm = NormalizeWatermarkMode(targetWm);
+                string fmt = NormalizeOutputFormat(targetFmt);
+                List<int[]> regions = new List<int[]>(item.Regions);
                 if (item.ActiveJob != null)
                 {
                     item.ActiveJob.Cancelled = true;
                     item.ActiveJob = null;
                 }
 
-                if (bg == "original" && enh == "off")
+                if (bg == "original" && enh == "off" && wm == "off" && fmt == "png" && regions.Count == 0)
                 {
-                    SwitchItemToFile(item, item.OriginalFilePath, "original", "off", string.Empty, false, false);
+                    SwitchItemToFile(item, item.OriginalFilePath, "original", "off", "off", "png", null, string.Empty, false, false);
                     UpdateModeHint();
                     return;
                 }
 
-                string cacheKey = bg + "|" + enh;
+                string cacheKey = BuildCacheKey(bg, enh, wm, fmt, regions);
                 string cachedPath;
                 if (item.CachedOutputs.TryGetValue(cacheKey, out cachedPath) &&
                     !string.IsNullOrEmpty(cachedPath) &&
                     File.Exists(cachedPath))
                 {
-                    SwitchItemToFile(item, cachedPath, bg, enh, BuildModeBadge(bg, enh), bg == "transparent", true);
+                    string cachedPreview;
+                    item.CachedPreviews.TryGetValue(cacheKey, out cachedPreview);
+                    SwitchItemToFile(item, cachedPath, bg, enh, wm, fmt, cachedPreview, BuildModeBadge(bg, enh, fmt), bg == "transparent", true);
                     UpdateModeHint();
                     return;
                 }
@@ -3191,7 +3519,7 @@ namespace DragImageHelper
                 string rootDir = Path.Combine(Path.GetTempPath(), "DragImage");
                 string outDir = Path.Combine(rootDir, "bg_" + Guid.NewGuid().ToString("N").Substring(0, 8));
                 Directory.CreateDirectory(outDir);
-                string outPath = Path.Combine(outDir, BuildOutputFileName(item.OriginalFilePath, bg, enh));
+                string outPath = Path.Combine(outDir, BuildOutputFileName(item.OriginalFilePath, bg, enh, wm, fmt, regions.Count > 0));
 
                 GlassCard card = item.CardPanel;
                 card.IsQueued = true;
@@ -3206,6 +3534,9 @@ namespace DragImageHelper
                 job.OutputPath = outPath;
                 job.Mode = bg;
                 job.EnhanceMode = enh;
+                job.WatermarkMode = wm;
+                job.Regions = regions;
+                job.OutputFormat = fmt;
                 job.StartedUtc = DateTime.UtcNow;
 
                 job.OnStart = delegate
@@ -3250,6 +3581,14 @@ namespace DragImageHelper
                             {
                                 card.StageLabel = string.Format("HD {0}%", pct);
                             }
+                            else if (stage == "watermark")
+                            {
+                                card.StageLabel = string.Format("Marca {0}%", pct);
+                            }
+                            else if (stage == "wm_download")
+                            {
+                                card.StageLabel = string.Format("Descargando modelo {0}%", pct);
+                            }
                             else if (stage == "mask")
                             {
                                 card.StageLabel = "Detectando...";
@@ -3280,7 +3619,8 @@ namespace DragImageHelper
                             if (ok && !string.IsNullOrEmpty(outputPath) && File.Exists(outputPath))
                             {
                                 item.CachedOutputs[cacheKey] = outputPath;
-                                SwitchItemToFile(item, outputPath, bg, enh, BuildModeBadge(bg, enh), bg == "transparent", true);
+                                item.CachedPreviews[cacheKey] = job.PreviewPath;
+                                SwitchItemToFile(item, outputPath, bg, enh, wm, fmt, job.PreviewPath, BuildModeBadge(bg, enh, fmt), bg == "transparent", true);
                                 if (!HasActiveJobs())
                                 {
                                     SetStatusText("¡Listo! Arrastra la miniatura a tu editor");
