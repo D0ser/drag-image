@@ -793,15 +793,14 @@ private final class WatermarkEditorWindow: NSWindow {
         hint.lineBreakMode = .byTruncatingTail
         glass.addSubview(hint)
 
-        let clearBtn = NSButton(title: "Borrar marcas", target: nil, action: #selector(onClear))
-        clearBtn.frame = NSRect(x: width - 334, y: 10, width: 116, height: 28)
         let cancelBtn = NSButton(title: "Cancelar", target: nil, action: #selector(onCancel))
-        cancelBtn.frame = NSRect(x: width - 214, y: 10, width: 96, height: 28)
+        cancelBtn.frame = NSRect(x: width - 234, y: 10, width: 96, height: 28)
         cancelBtn.keyEquivalent = "\u{1b}"
-        let okBtn = NSButton(title: "Aplicar", target: nil, action: #selector(onApply))
-        okBtn.frame = NSRect(x: width - 114, y: 10, width: 100, height: 28)
+        // "Borrar marcas" = erase the watermarks: it confirms and runs the job
+        let okBtn = NSButton(title: "Borrar marcas", target: nil, action: #selector(onApply))
+        okBtn.frame = NSRect(x: width - 134, y: 10, width: 120, height: 28)
         okBtn.keyEquivalent = "\r"
-        for b in [clearBtn, cancelBtn, okBtn] {
+        for b in [cancelBtn, okBtn] {
             b.target = self
             b.bezelStyle = .rounded
             glass.addSubview(b)
@@ -809,11 +808,6 @@ private final class WatermarkEditorWindow: NSWindow {
 
         contentView = glass
         center()
-    }
-
-    @objc private func onClear() {
-        canvas.newRects.removeAll()
-        canvas.needsDisplay = true
     }
 
     @objc private func onCancel() {
