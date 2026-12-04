@@ -696,6 +696,28 @@ def save_atomic_png(resultado: Image.Image, output_path: str, dpi=(MIN_OUTPUT_DP
     os.replace(tmp_path, output_path)
 
 
+def parse_job_options(req: dict, img_w: int, img_h: int):
+    """Valida watermark/regions/format de la peticion; regions como (x, y, w, h) recortadas a la imagen."""
+    watermark = str(req.get("watermark") or "off").lower()
+    if watermark not in ("off", "auto"):
+        raise ValueError(f"Marca de agua invalida: {watermark}")
+    fmt = str(req.get("format") or "png").lower()
+    if fmt not in ("png", "svg"):
+        raise ValueError(f"Formato invalido: {fmt}")
+    regions = []
+    raw = req.get("regions")
+    for r in (raw if isinstance(raw, list) else [])[:64]:
+        try:
+            x, y, w, h = (int(v) for v in r)
+        except (TypeError, ValueError):
+            continue
+        x0, y0 = max(x, 0), max(y, 0)
+        x1, y1 = min(x + w, img_w), min(y + h, img_h)
+        if x1 > x0 and y1 > y0:
+            regions.append((x0, y0, x1 - x0, y1 - y0))
+    return watermark, regions, fmt
+
+
 def run_worker():
     bajar_prioridad_windows()
     rembg_session = None
