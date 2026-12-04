@@ -3815,7 +3815,8 @@ namespace DragImageHelper
                 string enh = NormalizeEnhanceMode(targetEnhance);
                 string wm = NormalizeWatermarkMode(targetWm);
                 string fmt = NormalizeOutputFormat(targetFmt);
-                List<int[]> regions = new List<int[]>(newRegions ?? item.Regions);
+                // Keep regions from an editor job still running, so changing another option doesn't drop them
+                List<int[]> regions = new List<int[]>(newRegions ?? (item.ActiveJob != null && item.ActiveJob.Regions != null ? item.ActiveJob.Regions : item.Regions));
                 if (item.ActiveJob != null)
                 {
                     item.ActiveJob.Cancelled = true;

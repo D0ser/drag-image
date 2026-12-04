@@ -1246,7 +1246,8 @@ private final class ShelfController: NSObject {
         let enh = normalizeEnhanceMode(enhanceMode)
         let wm = normalizeWatermarkMode(watermarkMode)
         let fmt = normalizeOutputFormat(outputFormat)
-        let regions = newRegions ?? item.regions
+        // Keep regions from an editor job still running, so changing another option doesn't drop them
+        let regions = newRegions ?? item.activeJob?.regions ?? item.regions
         item.activeJob?.cancelled = true
 
         if bg == "original" && enh == "off" && wm == "off" && fmt == "png" && regions.isEmpty {
@@ -1314,6 +1315,8 @@ private final class ShelfController: NSObject {
         job.onComplete = { ok, path, err in
             DispatchQueue.main.async {
                 if item.disposed || job.cancelled { return }
+                // A finished job is no longer active, so its regions aren't carried into later jobs
+                if item.activeJob === job { item.activeJob = nil }
                 if ok, let p = path, FileManager.default.fileExists(atPath: p) {
                     item.cachedOutputs[cacheKey] = p
                     item.cachedPreviews[cacheKey] = job.previewPath

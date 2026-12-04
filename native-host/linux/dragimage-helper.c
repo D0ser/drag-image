@@ -1213,7 +1213,9 @@ static void set_item_active(ShelfItem *item, const char *path, const char *previ
 static void start_processing(ShelfItem *item, const char *target_bg, const char *target_enh,
                              const char *target_wm, const char *target_fmt, GArray *regions) {
     if (!item || item->disposed) return;
-    if (!regions) regions = item->regions;
+    /* Keep regions from an editor job still running, so changing another option doesn't drop them.
+       The cancelled job is freed later on this (main) thread, so its array outlives this call. */
+    if (!regions) regions = (item->active_job && item->active_job->regions) ? item->active_job->regions : item->regions;
     const char *bg = normalize_bg_mode(target_bg);
     const char *enh = normalize_enhance_mode(target_enh);
     const char *wm = normalize_watermark_mode(target_wm);
