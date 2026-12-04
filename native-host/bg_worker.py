@@ -24,7 +24,16 @@ if hasattr(sys.stdin, "reconfigure"):
 sys.stdout = sys.stderr
 
 
+_last_pct = {}
+
+
 def emit(obj):
+    # El progreso nunca retrocede dentro de un trabajo (las etapas de descarga/carga usan pct fijos bajos).
+    if obj.get("event") == "progress":
+        obj = {**obj, "pct": max(obj["pct"], _last_pct.get(obj["id"], 0))}
+        _last_pct[obj["id"]] = obj["pct"]
+    elif obj.get("event") == "done":
+        _last_pct.pop(obj.get("id"), None)
     _proto_out.write(json.dumps(obj, ensure_ascii=False) + "\n")
     _proto_out.flush()
 
@@ -83,6 +92,7 @@ WM_LAMA_URL = "https://huggingface.co/Carve/LaMa-ONNX/resolve/main/lama_fp32.onn
 WM_DET_URL = "https://huggingface.co/monkt/paddleocr-onnx/resolve/main/detection/v3/det.onnx"
 WM_LAMA_PATH = os.path.join(WM_MODELS_DIR, "lama_fp32.onnx")
 WM_DET_PATH = os.path.join(WM_MODELS_DIR, "paddleocr_det_v3.onnx")
+WM_MAX_AUTO_GROUPS = 8  # ~2 s por grupo en CPU: sin tope, una foto con mucho texto tardaria minutos
 WM_PAD = 8  # el borde difuminado de inpaint_regions (~50 %) cae sobre el fondo, no sobre la marca
 
 
@@ -202,7 +212,9 @@ def _download_atomic(url: str, dst_path: str):
     os.makedirs(os.path.dirname(dst_path), exist_ok=True)
     tmp_dl = dst_path + ".part"
     try:
-        urllib.request.urlretrieve(url, tmp_dl)
+        # timeout por lectura: una descarga atascada falla en vez de colgar el worker o el instalador
+        with urllib.request.urlopen(url, timeout=60) as resp, open(tmp_dl, "wb") as f:
+            shutil.copyfileobj(resp, f)
         os.replace(tmp_dl, dst_path)
     finally:
         if os.path.exists(tmp_dl):
@@ -749,14 +761,17 @@ def group_boxes(boxes, pad: int, gap: int):
     return [(x0, y0, x1 - x0, y1 - y0) for x0, y0, x1, y1 in gs]
 
 
-def inpaint_regions(img, boxes, inpaint_fn):
+def inpaint_regions(img, boxes, inpaint_fn, on_group=None):
     """Rellena las cajas (x, y, w, h) trabajando en recortes de 512x512; fuera de la mascara nada cambia."""
     W, H = img.size
     arr = np.array(img.convert("RGBA"))
     mask = np.zeros((H, W), dtype=bool)
     for x, y, w, h in boxes:
         mask[max(y, 0):max(y + h, 0), max(x, 0):max(x + w, 0)] = True
-    for gx, gy, gw, gh in group_boxes(boxes, pad=8, gap=32):
+    groups = group_boxes(boxes, pad=8, gap=32)
+    for i, (gx, gy, gw, gh) in enumerate(groups):
+        if on_group:
+            on_group(i, len(groups))
         side = max(2 * max(gw, gh), 512)
         ww, wh = min(side, W), min(side, H)
         x0 = min(max(gx + gw // 2 - ww // 2, 0), W - ww)
@@ -809,11 +824,11 @@ def ensure_wm_models(job_id: str) -> bool:
     try:
         for url, path in ((WM_DET_URL, WM_DET_PATH), (WM_LAMA_URL, WM_LAMA_PATH)):
             if not os.path.exists(path):
-                emit({"event": "progress", "id": job_id, "stage": "wm_download", "pct": 8})
+                emit({"event": "progress", "id": job_id, "stage": "wm_download", "pct": 10})
                 _download_atomic(url, path)
         return True
-    except Exception:
-        return False
+    except Exception as exc:
+        raise RuntimeError(f"Modelo de marca de agua no disponible: {exc}") from exc
 
 
 def _wm_session(cache: dict, key: str, path: str):
@@ -864,20 +879,31 @@ def _pad_box(b, W, H):
     return (x0, y0, min(x + w + WM_PAD, W) - x0, min(y + h + WM_PAD, H) - y0)
 
 
+def _largest_groups(boxes, limit=WM_MAX_AUTO_GROUPS):
+    """Deja solo las cajas de los `limit` grupos (como los de inpaint_regions) de mayor area."""
+    groups = sorted(group_boxes(boxes, pad=8, gap=32), key=lambda g: g[2] * g[3], reverse=True)[:limit]
+    inside = lambda b, g: g[0] <= b[0] and g[1] <= b[1] and b[0] + b[2] <= g[0] + g[2] and b[1] + b[3] <= g[1] + g[3]
+    return [b for b in boxes if any(inside(b, g) for g in groups)]
+
+
 def remove_watermark(img, watermark: str, regions: list, cache: dict, job_id: str):
     if watermark != "auto" and not regions:
         return img, ""
     if not ensure_wm_models(job_id):
         raise RuntimeError("Modelo de marca de agua no disponible: revisa tu conexion a internet")
-    boxes = list(regions)
+    W, H = img.size
+    boxes = [_pad_box(b, W, H) for b in regions]
     if watermark == "auto":
-        boxes += detect_text_boxes(img, _wm_session(cache, "wm_det", WM_DET_PATH))
+        boxes += _largest_groups([_pad_box(b, W, H) for b in detect_text_boxes(img, _wm_session(cache, "wm_det", WM_DET_PATH))])
     parts = [n for n, on in (("auto", watermark == "auto"), ("manual", bool(regions))) if on]
     engine = "wm:" + "+".join(parts)
     if not boxes:
         return img, "wm:none"
-    W, H = img.size
-    return inpaint_regions(img, [_pad_box(b, W, H) for b in boxes], get_lama_fn(cache)), engine
+
+    def on_group(i, n):
+        emit({"event": "progress", "id": job_id, "stage": "watermark", "pct": 10 + 10 * i // n})
+
+    return inpaint_regions(img, boxes, get_lama_fn(cache), on_group), engine
 
 
 def load_input(path):
@@ -1025,10 +1051,11 @@ def warmup_models():
     except Exception as exc:
         ok = False
         emit({"event": "warmup", "component": "upscayl", "ok": False, "error": str(exc)})
-    if not ensure_wm_models("warmup"):
+    try:
+        ensure_wm_models("warmup")
+    except Exception as exc:
         ok = False
-        emit({"event": "warmup", "component": "watermark", "ok": False,
-              "error": "Modelo de marca de agua no disponible"})
+        emit({"event": "warmup", "component": "watermark", "ok": False, "error": str(exc)})
     emit({"event": "warmup_done", "ok": ok})
     sys.exit(0 if ok else 1)
 

@@ -120,7 +120,7 @@ class RemoveWatermarkTest(unittest.TestCase):
 
     def test_manual_regions_padded_and_engine(self):
         seen = {}
-        def fake_inpaint(img, boxes, fn):
+        def fake_inpaint(img, boxes, fn, on_group=None):
             seen["boxes"] = boxes
             return img
         with mock.patch.object(bw, "ensure_wm_models", return_value=True), \
@@ -129,6 +129,31 @@ class RemoveWatermarkTest(unittest.TestCase):
             _, eng = bw.remove_watermark(Image.new("RGB", (100, 100)), "off", [(2, 50, 10, 10)], {}, "j")
         self.assertEqual(eng, "wm:manual")
         self.assertEqual(seen["boxes"], [(0, 42, 20, 26)])
+
+    def test_auto_groups_capped_largest_kept_manual_always(self):
+        calls, events = [], []
+        detected = [(40 + (i % 6) * 400, 40 + (i // 6) * 400, 20 + i, 20) for i in range(30)]
+        manual = [(2950, 2950, 10, 10)]
+        with mock.patch.object(bw, "ensure_wm_models", return_value=True), \
+             mock.patch.object(bw, "_wm_session", return_value=None), \
+             mock.patch.object(bw, "detect_text_boxes", return_value=detected), \
+             mock.patch.object(bw, "get_lama_fn", return_value=lambda r, m: (calls.append(1), r)[1]), \
+             mock.patch.object(bw, "emit", side_effect=events.append):
+            _, eng = bw.remove_watermark(Image.new("RGB", (3000, 3000)), "auto", manual, {}, "j")
+        self.assertEqual(eng, "wm:auto+manual")
+        self.assertEqual(len(calls), 9)  # 8 grupos automaticos + 1 manual
+        pcts = [e["pct"] for e in events if e.get("stage") == "watermark"]
+        self.assertEqual(len(pcts), 9)
+        self.assertEqual(pcts, sorted(pcts)); self.assertTrue(10 <= pcts[0] and pcts[-1] < 20)
+        kept = bw._largest_groups([bw._pad_box(b, 3000, 3000) for b in detected])
+        self.assertEqual(sorted(b[2] for b in kept), [20 + 16 + i for i in range(22, 30)])
+
+    def test_model_error_includes_reason(self):
+        with mock.patch.object(bw.os.path, "exists", return_value=False), \
+             mock.patch.object(bw, "_download_atomic", side_effect=OSError("sin red")), \
+             mock.patch.object(bw, "emit"):
+            with self.assertRaisesRegex(RuntimeError, "^Modelo de marca de agua no disponible: .*sin red"):
+                bw.remove_watermark(Image.new("RGB", (64, 64)), "auto", [], {}, "j")
 
     def test_detect_text_boxes_scales_back(self):
         class FakeDet:
@@ -150,6 +175,52 @@ class RemoveWatermarkTest(unittest.TestCase):
         # nucleo ~(400, 198, 400, 40) expandido por el unclip d = 400*40*1.5/880 ~ 27
         self.assertAlmostEqual(x, 373, delta=3); self.assertAlmostEqual(y, 171, delta=3)
         self.assertAlmostEqual(w, 454, delta=4); self.assertAlmostEqual(h, 94, delta=4)
+
+
+class DownloadAtomicTest(unittest.TestCase):
+    def test_stalled_download_raises_and_leaves_no_file(self):
+        import socket
+        class Stalled:
+            def __init__(self):
+                self.n = 0
+            def __enter__(self):
+                return self
+            def __exit__(self, *a):
+                return False
+            def read(self, *a):
+                self.n += 1
+                if self.n == 1:
+                    return b"partial"
+                raise socket.timeout("timed out")
+        d = tempfile.mkdtemp()
+        dst = os.path.join(d, "m", "model.onnx")
+        with mock.patch.object(bw.urllib.request, "urlopen", return_value=Stalled()) as uo:
+            with self.assertRaises(socket.timeout):
+                bw._download_atomic("https://example.invalid/m", dst)
+        self.assertEqual(uo.call_args.kwargs.get("timeout"), 60)
+        self.assertEqual(os.listdir(os.path.dirname(dst)), [])
+
+    def test_success_writes_atomically(self):
+        import io
+        d = tempfile.mkdtemp()
+        dst = os.path.join(d, "x.bin")
+        with mock.patch.object(bw.urllib.request, "urlopen", return_value=io.BytesIO(b"data")):
+            bw._download_atomic("https://example.invalid/x", dst)
+        self.assertEqual(open(dst, "rb").read(), b"data")
+        self.assertEqual(os.listdir(d), ["x.bin"])
+
+
+class EmitProgressTest(unittest.TestCase):
+    def test_progress_never_goes_backwards(self):
+        import io, json
+        buf = io.StringIO()
+        with mock.patch.object(bw, "_proto_out", buf):
+            for pct in (10, 10, 8, 12, 30):
+                bw.emit({"event": "progress", "id": "p", "stage": "s", "pct": pct})
+            bw.emit({"event": "done", "id": "p", "ok": True})
+            bw.emit({"event": "progress", "id": "p", "stage": "s", "pct": 5})
+        got = [json.loads(l).get("pct") for l in buf.getvalue().splitlines()]
+        self.assertEqual(got, [10, 10, 10, 12, 30, None, 5])
 
 
 class SaveSvgTest(unittest.TestCase):
