@@ -16,6 +16,8 @@
 
 typedef struct ShelfItem ShelfItem;
 typedef struct BgJob BgJob;
+// Manual watermark box [x, y, w, h] in original pixel coords
+typedef int WmRegion[4];
 
 struct BgJob {
     char *id;
@@ -23,6 +25,9 @@ struct BgJob {
     char *output_path;
     char *bg_mode;
     char *enhance_mode;
+    char *wm_mode;
+    char *out_format;
+    GArray *regions; /* WmRegion, owned copy */
     volatile int cancelled;
     ShelfItem *item;
     struct BgJob *next;
@@ -33,7 +38,12 @@ struct ShelfItem {
     char *file_path;
     char *active_bg;
     char *active_enhance;
+    char *active_wm;
+    char *active_format;
+    GArray *regions; /* WmRegion; editor lands in Task 11 */
+    char *preview_path; /* PNG thumbnail source when file_path is an SVG */
     GHashTable *cached_outputs;
+    GHashTable *cached_previews;
     BgJob *active_job;
     int disposed;
 
@@ -48,6 +58,7 @@ struct ShelfItem {
 typedef struct {
     int ok;
     char *output_path;
+    char *preview_path;
     char *error_msg;
     char *stage;
     int pct;
@@ -65,6 +76,8 @@ static volatile int g_shutting_down = 0;
 
 static char g_current_bg_mode[32] = "original";
 static char g_current_enhance_mode[16] = "off";
+static char g_current_wm_mode[8] = "off";
+static char g_current_out_format[8] = "png";
 
 static BgJob *g_job_head = NULL;
 static BgJob *g_job_tail = NULL;
@@ -83,10 +96,13 @@ static GtkWidget *g_drag_all_btn = NULL;
 static GtkWidget *g_clear_btn = NULL;
 static GtkWidget *g_bg_btns[3] = {NULL, NULL, NULL};
 static GtkWidget *g_enh_btns[4] = {NULL, NULL, NULL, NULL};
+static GtkWidget *g_wm_btns[2] = {NULL, NULL};
+static GtkWidget *g_fmt_btns[2] = {NULL, NULL};
 static GPtrArray *g_items = NULL;
 static int g_updating_mode_ui = 0;
 
-static void start_processing(ShelfItem *item, const char *target_bg, const char *target_enh);
+static void start_processing(ShelfItem *item, const char *target_bg, const char *target_enh,
+                             const char *target_wm, const char *target_fmt);
 static void remove_shelf_item(ShelfItem *item);
 static void clear_shelf_items(void);
 static void update_shelf_chrome(void);
@@ -104,6 +120,37 @@ static const char *normalize_enhance_mode(const char *mode) {
     if (g_ascii_strcasecmp(mode, "2x") == 0) return "2x";
     if (g_ascii_strcasecmp(mode, "4x") == 0) return "4x";
     return "off";
+}
+
+static const char *normalize_watermark_mode(const char *mode) {
+    return (mode && g_ascii_strcasecmp(mode, "auto") == 0) ? "auto" : "off";
+}
+
+static const char *normalize_output_format(const char *fmt) {
+    return (fmt && g_ascii_strcasecmp(fmt, "svg") == 0) ? "svg" : "png";
+}
+
+// Deterministic "x,y,w,h;x,y,w,h" so equal regions hit the same cache entry
+static char *build_cache_key(const char *bg, const char *enh, const char *wm, const char *fmt, GArray *regions) {
+    GString *k = g_string_new(NULL);
+    g_string_printf(k, "%s|%s|%s|%s|", bg, enh, wm, fmt);
+    for (guint i = 0; regions && i < regions->len; i++) {
+        WmRegion *r = &g_array_index(regions, WmRegion, i);
+        g_string_append_printf(k, "%s%d,%d,%d,%d", i > 0 ? ";" : "", (*r)[0], (*r)[1], (*r)[2], (*r)[3]);
+    }
+    return g_string_free(k, FALSE);
+}
+
+static void free_bg_job(BgJob *job) {
+    g_free(job->id);
+    g_free(job->input_path);
+    g_free(job->output_path);
+    g_free(job->bg_mode);
+    g_free(job->enhance_mode);
+    g_free(job->wm_mode);
+    g_free(job->out_format);
+    if (job->regions) g_array_unref(job->regions);
+    g_free(job);
 }
 
 static int read_exact(int fd, void *buf, size_t count) {
@@ -403,6 +450,8 @@ static gboolean on_job_progress_idle(gpointer data) {
         if (g_strcmp0(u->stage, "downloading_model") == 0) g_snprintf(txt, sizeof(txt), "Descargando...");
         else if (g_strcmp0(u->stage, "loading_model") == 0 || g_strcmp0(u->stage, "loading_enhancer") == 0) g_snprintf(txt, sizeof(txt), "Cargando IA...");
         else if (g_strcmp0(u->stage, "enhance") == 0) g_snprintf(txt, sizeof(txt), "HD %d%%", u->pct);
+        else if (g_strcmp0(u->stage, "watermark") == 0) g_snprintf(txt, sizeof(txt), "Marca %d%%", u->pct);
+        else if (g_strcmp0(u->stage, "wm_download") == 0) g_snprintf(txt, sizeof(txt), "Descargando modelo %d%%", u->pct);
         else if (g_strcmp0(u->stage, "mask") == 0) g_snprintf(txt, sizeof(txt), "Detectando...");
         else if (g_strcmp0(u->stage, "compose") == 0) g_snprintf(txt, sizeof(txt), "Refinando...");
         else g_snprintf(txt, sizeof(txt), "%d%%", u->pct);
@@ -425,7 +474,9 @@ static void refresh_card_display(ShelfItem *item) {
     g_free(bname);
 
     GError *err = NULL;
-    GdkPixbuf *pb = gdk_pixbuf_new_from_file_at_scale(item->file_path, 82, 70, TRUE, &err);
+    const char *thumb_src = (item->preview_path && g_file_test(item->preview_path, G_FILE_TEST_EXISTS))
+        ? item->preview_path : item->file_path;
+    GdkPixbuf *pb = gdk_pixbuf_new_from_file_at_scale(thumb_src, 82, 70, TRUE, &err);
     if (pb) {
         gtk_image_set_from_pixbuf(GTK_IMAGE(item->image_widget), pb);
         g_object_unref(pb);
@@ -435,8 +486,10 @@ static void refresh_card_display(ShelfItem *item) {
 
     char badge[32] = "";
     const char *b = "";
-    if (g_strcmp0(item->active_bg, "transparent") == 0) b = "PNG";
-    else if (g_strcmp0(item->active_bg, "white") == 0) b = "BLANCO";
+    int svg = g_strcmp0(item->active_format, "svg") == 0;
+    if (g_strcmp0(item->active_bg, "transparent") == 0) b = svg ? "SVG" : "PNG";
+    else if (g_strcmp0(item->active_bg, "white") == 0) b = svg ? "BLANCO SVG" : "BLANCO";
+    else if (svg) b = "SVG";
     if (g_strcmp0(item->active_enhance, "off") != 0) {
         char *up = g_ascii_strup(item->active_enhance, -1);
         if (*b) g_snprintf(badge, sizeof(badge), "%s %s", b, up);
@@ -464,14 +517,22 @@ static gboolean on_job_complete_idle(gpointer data) {
         gtk_widget_hide(item->progress_bar);
         gtk_widget_hide(item->progress_label);
         if (u->ok && u->output_path && g_file_test(u->output_path, G_FILE_TEST_EXISTS)) {
-            char *key = g_strdup_printf("%s|%s", u->job->bg_mode, u->job->enhance_mode);
+            BgJob *j = u->job;
+            char *key = build_cache_key(j->bg_mode, j->enhance_mode, j->wm_mode, j->out_format, j->regions);
+            g_hash_table_insert(item->cached_previews, g_strdup(key), g_strdup(u->preview_path));
             g_hash_table_insert(item->cached_outputs, key, g_strdup(u->output_path));
             g_free(item->file_path);
             item->file_path = g_strdup(u->output_path);
+            g_free(item->preview_path);
+            item->preview_path = g_strdup(u->preview_path);
             g_free(item->active_bg);
-            item->active_bg = g_strdup(u->job->bg_mode);
+            item->active_bg = g_strdup(j->bg_mode);
             g_free(item->active_enhance);
-            item->active_enhance = g_strdup(u->job->enhance_mode);
+            item->active_enhance = g_strdup(j->enhance_mode);
+            g_free(item->active_wm);
+            item->active_wm = g_strdup(j->wm_mode);
+            g_free(item->active_format);
+            item->active_format = g_strdup(j->out_format);
             refresh_card_display(item);
             if (g_footer_label) {
                 gtk_label_set_text(GTK_LABEL(g_footer_label), "¡Listo! Arrastra la miniatura a tu editor");
@@ -482,13 +543,9 @@ static gboolean on_job_complete_idle(gpointer data) {
         update_shelf_chrome();
     }
 
-    g_free(u->job->id);
-    g_free(u->job->input_path);
-    g_free(u->job->output_path);
-    g_free(u->job->bg_mode);
-    g_free(u->job->enhance_mode);
-    g_free(u->job);
+    free_bg_job(u->job);
     g_free(u->output_path);
+    g_free(u->preview_path);
     g_free(u->error_msg);
     g_free(u);
     return G_SOURCE_REMOVE;
@@ -504,19 +561,15 @@ static void post_progress(BgJob *job, const char *stage, int pct) {
     g_idle_add(on_job_progress_idle, u);
 }
 
-static void post_complete(BgJob *job, int ok, const char *output_path, const char *err_msg) {
+static void post_complete(BgJob *job, int ok, const char *output_path, const char *preview_path, const char *err_msg) {
     if (!g_has_display) {
-        g_free(job->id);
-        g_free(job->input_path);
-        g_free(job->output_path);
-        g_free(job->bg_mode);
-        g_free(job->enhance_mode);
-        g_free(job);
+        free_bg_job(job);
         return;
     }
     JobUiUpdate *u = g_new0(JobUiUpdate, 1);
     u->ok = ok;
     u->output_path = output_path ? g_strdup(output_path) : NULL;
+    u->preview_path = (preview_path && *preview_path) ? g_strdup(preview_path) : NULL;
     u->error_msg = err_msg ? g_strdup(err_msg) : NULL;
     u->item = job->item;
     u->job = job;
@@ -540,13 +593,13 @@ static void *py_worker_loop(void *arg) {
         pthread_mutex_unlock(&g_queue_lock);
 
         if (job->cancelled) {
-            post_complete(job, 0, NULL, NULL);
+            post_complete(job, 0, NULL, NULL, NULL);
             continue;
         }
 
         char *start_err = NULL;
         if (!ensure_py_worker(&start_err)) {
-            post_complete(job, 0, NULL, start_err);
+            post_complete(job, 0, NULL, NULL, start_err);
             g_free(start_err);
             continue;
         }
@@ -563,6 +616,19 @@ static void *py_worker_loop(void *arg) {
         json_builder_add_string_value(b, job->bg_mode);
         json_builder_set_member_name(b, "enhance");
         json_builder_add_string_value(b, job->enhance_mode);
+        json_builder_set_member_name(b, "watermark");
+        json_builder_add_string_value(b, job->wm_mode);
+        json_builder_set_member_name(b, "regions");
+        json_builder_begin_array(b);
+        for (guint i = 0; job->regions && i < job->regions->len; i++) {
+            WmRegion *r = &g_array_index(job->regions, WmRegion, i);
+            json_builder_begin_array(b);
+            for (int k = 0; k < 4; k++) json_builder_add_int_value(b, (*r)[k]);
+            json_builder_end_array(b);
+        }
+        json_builder_end_array(b);
+        json_builder_set_member_name(b, "format");
+        json_builder_add_string_value(b, job->out_format);
         json_builder_end_object(b);
 
         JsonGenerator *gen = json_generator_new();
@@ -605,8 +671,9 @@ static void *py_worker_loop(void *arg) {
                     if (g_strcmp0(eid, job->id) == 0) {
                         int ok = json_object_has_member(obj, "ok") ? json_object_get_boolean_member(obj, "ok") : 0;
                         const char *outp = (ok && json_object_has_member(obj, "output")) ? json_object_get_string_member(obj, "output") : NULL;
+                        const char *prev = (ok && json_object_has_member(obj, "preview")) ? json_object_get_string_member(obj, "preview") : NULL;
                         const char *em = (!ok && json_object_has_member(obj, "error")) ? json_object_get_string_member(obj, "error") : NULL;
-                        post_complete(job, ok, outp, em);
+                        post_complete(job, ok, outp, prev, em);
                         finished = 1;
                         g_object_unref(parser);
                         break;
@@ -618,7 +685,7 @@ static void *py_worker_loop(void *arg) {
 
         if (!finished) {
             stop_py_worker();
-            post_complete(job, 0, NULL, "El proceso de IA se cerro inesperadamente");
+            post_complete(job, 0, NULL, NULL, "El proceso de IA se cerro inesperadamente");
         }
     }
     stop_py_worker();
@@ -656,6 +723,16 @@ static void sync_mode_buttons_ui(void) {
     for (int i = 0; i < 4; i++) {
         if (g_enh_btns[i]) {
             gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(g_enh_btns[i]), g_strcmp0(g_current_enhance_mode, enhs[i]) == 0);
+        }
+    }
+    const char *wms[2] = {"off", "auto"};
+    const char *fmts[2] = {"png", "svg"};
+    for (int i = 0; i < 2; i++) {
+        if (g_wm_btns[i]) {
+            gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(g_wm_btns[i]), g_strcmp0(g_current_wm_mode, wms[i]) == 0);
+        }
+        if (g_fmt_btns[i]) {
+            gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(g_fmt_btns[i]), g_strcmp0(g_current_out_format, fmts[i]) == 0);
         }
     }
     g_updating_mode_ui = 0;
@@ -706,14 +783,26 @@ static void on_menu_bg_selected(GtkMenuItem *mi, gpointer data) {
     (void)mi;
     ShelfItem *item = (ShelfItem *)g_object_get_data(G_OBJECT(mi), "item");
     const char *mode = (const char *)data;
-    if (item && !item->disposed) start_processing(item, mode, item->active_enhance);
+    if (item && !item->disposed) start_processing(item, mode, item->active_enhance, item->active_wm, item->active_format);
 }
 
 static void on_menu_enh_selected(GtkMenuItem *mi, gpointer data) {
     (void)mi;
     ShelfItem *item = (ShelfItem *)g_object_get_data(G_OBJECT(mi), "item");
     const char *enh = (const char *)data;
-    if (item && !item->disposed) start_processing(item, item->active_bg, enh);
+    if (item && !item->disposed) start_processing(item, item->active_bg, enh, item->active_wm, item->active_format);
+}
+
+static void on_menu_wm_selected(GtkMenuItem *mi, gpointer data) {
+    ShelfItem *item = (ShelfItem *)g_object_get_data(G_OBJECT(mi), "item");
+    const char *wm = (const char *)data;
+    if (item && !item->disposed) start_processing(item, item->active_bg, item->active_enhance, wm, item->active_format);
+}
+
+static void on_menu_fmt_selected(GtkMenuItem *mi, gpointer data) {
+    ShelfItem *item = (ShelfItem *)g_object_get_data(G_OBJECT(mi), "item");
+    const char *fmt = (const char *)data;
+    if (item && !item->disposed) start_processing(item, item->active_bg, item->active_enhance, item->active_wm, fmt);
 }
 
 static void on_menu_remove_selected(GtkMenuItem *mi, gpointer data) {
@@ -744,6 +833,28 @@ static gboolean on_card_button_press(GtkWidget *w, GdkEventButton *ev, gpointer 
             gtk_menu_shell_append(GTK_MENU_SHELL(menu), mi);
         }
         gtk_menu_shell_append(GTK_MENU_SHELL(menu), gtk_separator_menu_item_new());
+        const char *wm_labels[2] = {"Marca de agua: Off", "Marca de agua: Auto"};
+        const char *wm_vals[2] = {"off", "auto"};
+        for (int i = 0; i < 2; i++) {
+            GtkWidget *mi = gtk_menu_item_new_with_label(wm_labels[i]);
+            g_object_set_data(G_OBJECT(mi), "item", item);
+            g_signal_connect(mi, "activate", G_CALLBACK(on_menu_wm_selected), (gpointer)wm_vals[i]);
+            gtk_menu_shell_append(GTK_MENU_SHELL(menu), mi);
+        }
+        // Region editor lands in Task 11; disabled until then
+        GtkWidget *mark = gtk_menu_item_new_with_label("Marcar marca de agua…");
+        gtk_widget_set_sensitive(mark, FALSE);
+        gtk_menu_shell_append(GTK_MENU_SHELL(menu), mark);
+        gtk_menu_shell_append(GTK_MENU_SHELL(menu), gtk_separator_menu_item_new());
+        const char *fmt_labels[2] = {"Formato: PNG", "Formato: SVG"};
+        const char *fmt_vals[2] = {"png", "svg"};
+        for (int i = 0; i < 2; i++) {
+            GtkWidget *mi = gtk_menu_item_new_with_label(fmt_labels[i]);
+            g_object_set_data(G_OBJECT(mi), "item", item);
+            g_signal_connect(mi, "activate", G_CALLBACK(on_menu_fmt_selected), (gpointer)fmt_vals[i]);
+            gtk_menu_shell_append(GTK_MENU_SHELL(menu), mi);
+        }
+        gtk_menu_shell_append(GTK_MENU_SHELL(menu), gtk_separator_menu_item_new());
         GtkWidget *rm = gtk_menu_item_new_with_label("Quitar del estante");
         g_signal_connect(rm, "activate", G_CALLBACK(on_menu_remove_selected), item);
         gtk_menu_shell_append(GTK_MENU_SHELL(menu), rm);
@@ -765,7 +876,12 @@ static void free_shelf_item_struct(ShelfItem *item) {
     g_free(item->file_path);
     g_free(item->active_bg);
     g_free(item->active_enhance);
+    g_free(item->active_wm);
+    g_free(item->active_format);
+    g_free(item->preview_path);
+    if (item->regions) g_array_unref(item->regions);
     if (item->cached_outputs) g_hash_table_destroy(item->cached_outputs);
+    if (item->cached_previews) g_hash_table_destroy(item->cached_previews);
     g_free(item);
 }
 
@@ -798,41 +914,53 @@ static void clear_shelf_items(void) {
     update_shelf_chrome();
 }
 
-static void start_processing(ShelfItem *item, const char *target_bg, const char *target_enh) {
+static void set_item_active(ShelfItem *item, const char *path, const char *preview,
+                            const char *bg, const char *enh, const char *wm, const char *fmt) {
+    // Dup first: path/preview may point into the item's own cache tables
+    char *np = g_strdup(path);
+    char *npv = g_strdup(preview);
+    g_free(item->file_path);
+    item->file_path = np;
+    g_free(item->preview_path);
+    item->preview_path = npv;
+    g_free(item->active_bg);
+    item->active_bg = g_strdup(bg);
+    g_free(item->active_enhance);
+    item->active_enhance = g_strdup(enh);
+    g_free(item->active_wm);
+    item->active_wm = g_strdup(wm);
+    g_free(item->active_format);
+    item->active_format = g_strdup(fmt);
+    gtk_widget_hide(item->progress_bar);
+    gtk_widget_hide(item->progress_label);
+    refresh_card_display(item);
+}
+
+static void start_processing(ShelfItem *item, const char *target_bg, const char *target_enh,
+                             const char *target_wm, const char *target_fmt) {
     if (!item || item->disposed) return;
     const char *bg = normalize_bg_mode(target_bg);
     const char *enh = normalize_enhance_mode(target_enh);
+    const char *wm = normalize_watermark_mode(target_wm);
+    const char *fmt = normalize_output_format(target_fmt);
+    guint n_regions = item->regions ? item->regions->len : 0;
 
     if (item->active_job) {
         item->active_job->cancelled = 1;
         item->active_job = NULL;
     }
 
-    if (g_strcmp0(bg, "original") == 0 && g_strcmp0(enh, "off") == 0) {
-        g_free(item->file_path);
-        item->file_path = g_strdup(item->original_path);
-        g_free(item->active_bg);
-        item->active_bg = g_strdup("original");
-        g_free(item->active_enhance);
-        item->active_enhance = g_strdup("off");
-        gtk_widget_hide(item->progress_bar);
-        gtk_widget_hide(item->progress_label);
-        refresh_card_display(item);
+    if (g_strcmp0(bg, "original") == 0 && g_strcmp0(enh, "off") == 0 &&
+        g_strcmp0(wm, "off") == 0 && g_strcmp0(fmt, "png") == 0 && n_regions == 0) {
+        set_item_active(item, item->original_path, NULL, "original", "off", "off", "png");
         return;
     }
 
-    char *cache_key = g_strdup_printf("%s|%s", bg, enh);
+    char *cache_key = build_cache_key(bg, enh, wm, fmt, item->regions);
     const char *cached = (const char *)g_hash_table_lookup(item->cached_outputs, cache_key);
     if (cached && g_file_test(cached, G_FILE_TEST_EXISTS)) {
-        g_free(item->file_path);
-        item->file_path = g_strdup(cached);
-        g_free(item->active_bg);
-        item->active_bg = g_strdup(bg);
-        g_free(item->active_enhance);
-        item->active_enhance = g_strdup(enh);
-        gtk_widget_hide(item->progress_bar);
-        gtk_widget_hide(item->progress_label);
-        refresh_card_display(item);
+        const char *cached_prev = (const char *)g_hash_table_lookup(item->cached_previews, cache_key);
+        set_item_active(item, cached, cached_prev, bg, enh, wm, fmt);
         g_free(cache_key);
         return;
     }
@@ -852,10 +980,11 @@ static void start_processing(ShelfItem *item, const char *target_bg, const char 
     char *dot = strrchr(base, '.');
     if (dot) *dot = '\0';
     GString *out_name = g_string_new(base);
+    if (g_strcmp0(wm, "off") != 0 || n_regions > 0) g_string_append(out_name, "_limpia");
     if (g_strcmp0(bg, "white") == 0) g_string_append(out_name, "_blanco");
     else if (g_strcmp0(bg, "transparent") == 0) g_string_append(out_name, "_transparente");
     if (g_strcmp0(enh, "off") != 0) g_string_append_printf(out_name, "_%s", enh);
-    g_string_append(out_name, ".png");
+    g_string_append(out_name, g_strcmp0(fmt, "svg") == 0 ? "_vector.svg" : ".png");
 
     char *out_path = g_build_filename(out_dir, out_name->str, NULL);
     g_string_free(out_name, TRUE);
@@ -868,6 +997,10 @@ static void start_processing(ShelfItem *item, const char *target_bg, const char 
     job->output_path = out_path;
     job->bg_mode = g_strdup(bg);
     job->enhance_mode = g_strdup(enh);
+    job->wm_mode = g_strdup(wm);
+    job->out_format = g_strdup(fmt);
+    job->regions = g_array_sized_new(FALSE, FALSE, sizeof(WmRegion), n_regions);
+    if (n_regions > 0) g_array_append_vals(job->regions, item->regions->data, n_regions);
     job->item = item;
 
     item->active_job = job;
@@ -879,7 +1012,8 @@ static void start_processing(ShelfItem *item, const char *target_bg, const char 
     enqueue_bg_job(job);
 }
 
-static void add_file_to_shelf(const char *path, const char *req_bg, const char *req_enh) {
+static void add_file_to_shelf(const char *path, const char *req_bg, const char *req_enh,
+                              const char *req_wm, const char *req_fmt) {
     if (!g_has_display || !g_window || !path || !g_file_test(path, G_FILE_TEST_EXISTS)) return;
 
     for (guint i = 0; i < g_items->len; i++) {
@@ -894,7 +1028,11 @@ static void add_file_to_shelf(const char *path, const char *req_bg, const char *
     item->file_path = g_strdup(path);
     item->active_bg = g_strdup("original");
     item->active_enhance = g_strdup("off");
+    item->active_wm = g_strdup("off");
+    item->active_format = g_strdup("png");
+    item->regions = g_array_new(FALSE, FALSE, sizeof(WmRegion));
     item->cached_outputs = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, g_free);
+    item->cached_previews = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, g_free);
 
     GtkWidget *event_box = gtk_event_box_new();
     gtk_widget_set_size_request(event_box, 100, 118);
@@ -964,8 +1102,11 @@ static void add_file_to_shelf(const char *path, const char *req_bg, const char *
 
     const char *bg = normalize_bg_mode(req_bg);
     const char *enh = normalize_enhance_mode(req_enh);
-    if (g_strcmp0(bg, "original") != 0 || g_strcmp0(enh, "off") != 0) {
-        start_processing(item, bg, enh);
+    const char *wm = normalize_watermark_mode(req_wm);
+    const char *fmt = normalize_output_format(req_fmt);
+    if (g_strcmp0(bg, "original") != 0 || g_strcmp0(enh, "off") != 0 ||
+        g_strcmp0(wm, "off") != 0 || g_strcmp0(fmt, "png") != 0) {
+        start_processing(item, bg, enh, wm, fmt);
     }
 }
 
@@ -1003,6 +1144,38 @@ static void on_enh_btn_toggled(GtkToggleButton *btn, gpointer data) {
     g_object_unref(b);
 }
 
+static void on_wm_btn_toggled(GtkToggleButton *btn, gpointer data) {
+    if (g_updating_mode_ui || !gtk_toggle_button_get_active(btn)) return;
+    g_snprintf(g_current_wm_mode, sizeof(g_current_wm_mode), "%s", normalize_watermark_mode((const char *)data));
+    sync_mode_buttons_ui();
+
+    JsonBuilder *b = json_builder_new();
+    json_builder_begin_object(b);
+    json_builder_set_member_name(b, "type");
+    json_builder_add_string_value(b, "WATERMARK_MODE_CHANGED");
+    json_builder_set_member_name(b, "watermarkMode");
+    json_builder_add_string_value(b, g_current_wm_mode);
+    json_builder_end_object(b);
+    send_json_builder(b);
+    g_object_unref(b);
+}
+
+static void on_fmt_btn_toggled(GtkToggleButton *btn, gpointer data) {
+    if (g_updating_mode_ui || !gtk_toggle_button_get_active(btn)) return;
+    g_snprintf(g_current_out_format, sizeof(g_current_out_format), "%s", normalize_output_format((const char *)data));
+    sync_mode_buttons_ui();
+
+    JsonBuilder *b = json_builder_new();
+    json_builder_begin_object(b);
+    json_builder_set_member_name(b, "type");
+    json_builder_add_string_value(b, "OUTPUT_FORMAT_CHANGED");
+    json_builder_set_member_name(b, "outputFormat");
+    json_builder_add_string_value(b, g_current_out_format);
+    json_builder_end_object(b);
+    send_json_builder(b);
+    g_object_unref(b);
+}
+
 static gboolean on_header_press(GtkWidget *w, GdkEventButton *ev, gpointer data) {
     (void)w; (void)data;
     if (ev->type == GDK_BUTTON_PRESS && ev->button == 1 && g_window) {
@@ -1029,7 +1202,7 @@ static void on_shelf_drag_data_received(GtkWidget *w, GdkDragContext *ctx, gint 
         for (int i = 0; uris[i]; i++) {
             gchar *path = g_filename_from_uri(uris[i], NULL, NULL);
             if (path) {
-                add_file_to_shelf(path, g_current_bg_mode, g_current_enhance_mode);
+                add_file_to_shelf(path, g_current_bg_mode, g_current_enhance_mode, g_current_wm_mode, g_current_out_format);
                 g_free(path);
             }
         }
@@ -1049,7 +1222,7 @@ static void ensure_shelf_window(void) {
     gtk_window_set_decorated(GTK_WINDOW(g_window), FALSE);
     gtk_window_set_keep_above(GTK_WINDOW(g_window), TRUE);
     gtk_window_set_skip_taskbar_hint(GTK_WINDOW(g_window), TRUE);
-    gtk_window_set_default_size(GTK_WINDOW(g_window), 364, 372);
+    gtk_window_set_default_size(GTK_WINDOW(g_window), 364, 404);
     g_signal_connect(g_window, "delete-event", G_CALLBACK(gtk_widget_hide_on_delete), NULL);
 
     GdkScreen *screen = gtk_widget_get_screen(g_window);
@@ -1136,6 +1309,30 @@ static void ensure_shelf_window(void) {
         gtk_box_pack_start(GTK_BOX(enh_row), g_enh_btns[i], TRUE, TRUE, 0);
     }
 
+    // Watermark + output format row (two independent radio groups)
+    GtkWidget *wf_row = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 4);
+    gtk_box_pack_start(GTK_BOX(root_box), wf_row, FALSE, FALSE, 0);
+    const char *wm_lbls[2] = {"Marca Off", "Marca Auto"};
+    const char *wm_vals[2] = {"off", "auto"};
+    const char *fmt_lbls[2] = {"PNG", "SVG"};
+    const char *fmt_vals[2] = {"png", "svg"};
+    for (int i = 0; i < 2; i++) {
+        g_wm_btns[i] = i == 0 ? gtk_radio_button_new_with_label(NULL, wm_lbls[i])
+                              : gtk_radio_button_new_with_label_from_widget(GTK_RADIO_BUTTON(g_wm_btns[0]), wm_lbls[i]);
+        gtk_toggle_button_set_mode(GTK_TOGGLE_BUTTON(g_wm_btns[i]), FALSE);
+        gtk_style_context_add_class(gtk_widget_get_style_context(g_wm_btns[i]), "mode-pill");
+        g_signal_connect(g_wm_btns[i], "toggled", G_CALLBACK(on_wm_btn_toggled), (gpointer)wm_vals[i]);
+        gtk_box_pack_start(GTK_BOX(wf_row), g_wm_btns[i], TRUE, TRUE, 0);
+    }
+    for (int i = 0; i < 2; i++) {
+        g_fmt_btns[i] = i == 0 ? gtk_radio_button_new_with_label(NULL, fmt_lbls[i])
+                               : gtk_radio_button_new_with_label_from_widget(GTK_RADIO_BUTTON(g_fmt_btns[0]), fmt_lbls[i]);
+        gtk_toggle_button_set_mode(GTK_TOGGLE_BUTTON(g_fmt_btns[i]), FALSE);
+        gtk_style_context_add_class(gtk_widget_get_style_context(g_fmt_btns[i]), "mode-pill");
+        g_signal_connect(g_fmt_btns[i], "toggled", G_CALLBACK(on_fmt_btn_toggled), (gpointer)fmt_vals[i]);
+        gtk_box_pack_start(GTK_BOX(wf_row), g_fmt_btns[i], TRUE, TRUE, 0);
+    }
+
     // Scrollable card flow
     GtkWidget *scroll = gtk_scrolled_window_new(NULL, NULL);
     gtk_scrolled_window_set_policy(GTK_SCROLLED_WINDOW(scroll), GTK_POLICY_NEVER, GTK_POLICY_AUTOMATIC);
@@ -1170,6 +1367,8 @@ typedef struct {
     char *path;
     char *bg_mode;
     char *enh_mode;
+    char *wm_mode;
+    char *out_format;
     int add_to_shelf;
     int show_shelf;
     int has_pos;
@@ -1190,7 +1389,7 @@ static void show_shelf_at(int has_pos, int x, int y) {
 static gboolean on_ui_command_idle(gpointer data) {
     UiCommand *c = (UiCommand *)data;
     if (g_strcmp0(c->type, "STAGE") == 0) {
-        if (c->add_to_shelf) add_file_to_shelf(c->path, c->bg_mode, c->enh_mode);
+        if (c->add_to_shelf) add_file_to_shelf(c->path, c->bg_mode, c->enh_mode, c->wm_mode, c->out_format);
         if (c->show_shelf) show_shelf_at(c->has_pos, c->x, c->y);
     } else if (g_strcmp0(c->type, "SHOW") == 0) {
         show_shelf_at(c->has_pos, c->x, c->y);
@@ -1211,6 +1410,8 @@ static gboolean on_ui_command_idle(gpointer data) {
     g_free(c->path);
     g_free(c->bg_mode);
     g_free(c->enh_mode);
+    g_free(c->wm_mode);
+    g_free(c->out_format);
     g_free(c);
     return G_SOURCE_REMOVE;
 }
@@ -1264,6 +1465,8 @@ static void *stdio_reader_loop(void *arg) {
             json_builder_set_member_name(b, "platform"); json_builder_add_string_value(b, "linux");
             json_builder_set_member_name(b, "bgMode"); json_builder_add_string_value(b, g_current_bg_mode);
             json_builder_set_member_name(b, "enhanceMode"); json_builder_add_string_value(b, g_current_enhance_mode);
+            json_builder_set_member_name(b, "watermarkMode"); json_builder_add_string_value(b, g_current_wm_mode);
+            json_builder_set_member_name(b, "outputFormat"); json_builder_add_string_value(b, g_current_out_format);
             json_builder_set_member_name(b, "pythonInstalled"); json_builder_add_boolean_value(b, py_ok ? TRUE : FALSE);
             json_builder_set_member_name(b, "bgAvailable"); json_builder_add_boolean_value(b, deps_ok ? TRUE : FALSE);
             json_builder_end_object(b);
@@ -1342,6 +1545,38 @@ static void *stdio_reader_loop(void *arg) {
             json_builder_end_object(b);
             send_json_builder(b);
             g_object_unref(b);
+        } else if (g_strcmp0(msg_type, "SET_WATERMARK_MODE") == 0) {
+            const char *wm = json_object_has_member(msg, "watermarkMode") ? json_object_get_string_member(msg, "watermarkMode") : "";
+            g_snprintf(g_current_wm_mode, sizeof(g_current_wm_mode), "%s", normalize_watermark_mode(wm));
+            UiCommand *c = g_new0(UiCommand, 1);
+            c->type = g_strdup("SYNC_MODES");
+            dispatch_ui_cmd(c);
+
+            JsonBuilder *b = json_builder_new();
+            json_builder_begin_object(b);
+            json_builder_set_member_name(b, "ok"); json_builder_add_boolean_value(b, TRUE);
+            json_builder_set_member_name(b, "type"); json_builder_add_string_value(b, "WATERMARK_MODE_SET");
+            json_builder_set_member_name(b, "id"); json_builder_add_string_value(b, req_id);
+            json_builder_set_member_name(b, "watermarkMode"); json_builder_add_string_value(b, g_current_wm_mode);
+            json_builder_end_object(b);
+            send_json_builder(b);
+            g_object_unref(b);
+        } else if (g_strcmp0(msg_type, "SET_OUTPUT_FORMAT") == 0) {
+            const char *fmt = json_object_has_member(msg, "outputFormat") ? json_object_get_string_member(msg, "outputFormat") : "";
+            g_snprintf(g_current_out_format, sizeof(g_current_out_format), "%s", normalize_output_format(fmt));
+            UiCommand *c = g_new0(UiCommand, 1);
+            c->type = g_strdup("SYNC_MODES");
+            dispatch_ui_cmd(c);
+
+            JsonBuilder *b = json_builder_new();
+            json_builder_begin_object(b);
+            json_builder_set_member_name(b, "ok"); json_builder_add_boolean_value(b, TRUE);
+            json_builder_set_member_name(b, "type"); json_builder_add_string_value(b, "OUTPUT_FORMAT_SET");
+            json_builder_set_member_name(b, "id"); json_builder_add_string_value(b, req_id);
+            json_builder_set_member_name(b, "outputFormat"); json_builder_add_string_value(b, g_current_out_format);
+            json_builder_end_object(b);
+            send_json_builder(b);
+            g_object_unref(b);
         } else if (g_strcmp0(msg_type, "STAGE_FILE") == 0) {
             const char *filename = json_object_has_member(msg, "filename") ? json_object_get_string_member(msg, "filename") : "imagen.png";
             const char *b64 = json_object_has_member(msg, "base64") ? json_object_get_string_member(msg, "base64") : "";
@@ -1351,6 +1586,10 @@ static void *stdio_reader_loop(void *arg) {
             const char *re = json_object_has_member(msg, "enhanceMode") ? json_object_get_string_member(msg, "enhanceMode") : "";
             const char *eff_bg = (rb && *rb) ? normalize_bg_mode(rb) : g_current_bg_mode;
             const char *eff_enh = (re && *re) ? normalize_enhance_mode(re) : g_current_enhance_mode;
+            const char *rw = json_object_has_member(msg, "watermarkMode") ? json_object_get_string_member(msg, "watermarkMode") : "";
+            const char *rf = json_object_has_member(msg, "outputFormat") ? json_object_get_string_member(msg, "outputFormat") : "";
+            const char *eff_wm = (rw && *rw) ? normalize_watermark_mode(rw) : g_current_wm_mode;
+            const char *eff_fmt = (rf && *rf) ? normalize_output_format(rf) : g_current_out_format;
 
             gsize raw_len = 0;
             guchar *raw = g_base64_decode(b64, &raw_len);
@@ -1376,6 +1615,8 @@ static void *stdio_reader_loop(void *arg) {
                 c->path = g_strdup(staged);
                 c->bg_mode = g_strdup(eff_bg);
                 c->enh_mode = g_strdup(eff_enh);
+                c->wm_mode = g_strdup(eff_wm);
+                c->out_format = g_strdup(eff_fmt);
                 c->add_to_shelf = add_to_shelf;
                 c->show_shelf = show_shelf;
                 if (json_object_has_member(msg, "x") && json_object_has_member(msg, "y") &&
@@ -1387,7 +1628,8 @@ static void *stdio_reader_loop(void *arg) {
                 dispatch_ui_cmd(c);
             }
 
-            int processing = (g_strcmp0(eff_bg, "original") != 0 || g_strcmp0(eff_enh, "off") != 0) && is_bg_available();
+            int processing = (g_strcmp0(eff_bg, "original") != 0 || g_strcmp0(eff_enh, "off") != 0 ||
+                              g_strcmp0(eff_wm, "off") != 0 || g_strcmp0(eff_fmt, "png") != 0) && is_bg_available();
             JsonBuilder *b = json_builder_new();
             json_builder_begin_object(b);
             json_builder_set_member_name(b, "ok"); json_builder_add_boolean_value(b, TRUE);
@@ -1396,6 +1638,8 @@ static void *stdio_reader_loop(void *arg) {
             json_builder_set_member_name(b, "path"); json_builder_add_string_value(b, staged);
             json_builder_set_member_name(b, "bgMode"); json_builder_add_string_value(b, eff_bg);
             json_builder_set_member_name(b, "enhanceMode"); json_builder_add_string_value(b, eff_enh);
+            json_builder_set_member_name(b, "watermarkMode"); json_builder_add_string_value(b, eff_wm);
+            json_builder_set_member_name(b, "outputFormat"); json_builder_add_string_value(b, eff_fmt);
             json_builder_set_member_name(b, "processing"); json_builder_add_boolean_value(b, processing);
             json_builder_end_object(b);
             send_json_builder(b);
