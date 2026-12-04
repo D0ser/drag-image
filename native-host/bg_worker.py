@@ -732,13 +732,14 @@ def inpaint_regions(img, boxes, inpaint_fn):
             continue
         rgb = arr[y0:y0 + wh, x0:x0 + ww, :3]
         rgb512 = np.asarray(Image.fromarray(rgb).resize((512, 512), Image.BILINEAR))
-        m512 = np.asarray(Image.fromarray(m.astype(np.uint8) * 255).resize((512, 512), Image.NEAREST))
+        # BOX en float: cualquier pixel cubierto sobrevive al reducir (NEAREST borraria lineas finas).
+        m512 = (np.asarray(Image.fromarray(m.astype(np.float32)).resize((512, 512), Image.BOX)) > 0).astype(np.uint8) * 255
         res = inpaint_fn(rgb512, m512)
         res = np.asarray(Image.fromarray(np.ascontiguousarray(res)).resize((ww, wh), Image.BICUBIC))
-        # Difuminado de 3 px; truncate=2 limita el halo a 6 px y max() deja la mascara al 100 %.
-        a = np.maximum(gaussian_filter(m.astype(np.float32), 3, truncate=2), m)[..., None]
+        # Difuminado de 3 px solo hacia dentro de la mascara: fuera, cada pixel queda identico.
+        a = (gaussian_filter(m.astype(np.float32), 3) * m)[..., None]
         mixed = np.rint(rgb * (1 - a) + res * a).astype(np.uint8)
-        arr[y0:y0 + wh, x0:x0 + ww, :3] = np.where(a > 0, mixed, rgb)
+        arr[y0:y0 + wh, x0:x0 + ww, :3] = np.where(m[..., None], mixed, rgb)
     out = Image.fromarray(arr)
     return out if img.mode == "RGBA" else out.convert(img.mode)
 

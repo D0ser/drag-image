@@ -58,9 +58,23 @@ class InpaintRegionsTest(unittest.TestCase):
         out = bw.inpaint_regions(img, [(0, 0, 20, 10), (80, 50, 20, 10)], fake_fill)
         b = np.asarray(out)
         self.assertEqual(out.size, (100, 60))
-        self.assertEqual(tuple(b[5, 10]), (255, 0, 0))
-        self.assertEqual(tuple(b[55, 90]), (255, 0, 0))
+        self.assertGreater(b[5, 10, 0], 200)  # caja fina: el difuminado interior no llega al 100 %
+        self.assertGreater(b[55, 90, 0], 200)
         self.assertEqual(tuple(b[30, 50]), (1, 2, 3))
+
+    def test_pixels_outside_box_identical_even_if_fn_changes_everything(self):
+        rng = np.random.default_rng(0)
+        img = Image.fromarray(rng.integers(0, 255, (200, 300, 4), dtype=np.uint8), "RGBA")
+        out = bw.inpaint_regions(img, [(100, 80, 40, 30)], lambda r, m: 255 - r)
+        a, b = np.asarray(img).copy(), np.asarray(out).copy()
+        a[80:110, 100:140] = b[80:110, 100:140] = 0
+        self.assertTrue((a == b).all())
+
+    def test_thin_box_survives_downscale(self):
+        seen = []
+        bw.inpaint_regions(Image.new("RGB", (3000, 3000)), [(100, 1000, 1500, 3)],
+                           lambda r, m: (seen.append(int((m > 0).sum())), r)[1])
+        self.assertTrue(seen and seen[0] > 0)
 
     def test_group_boxes_merges_close(self):
         self.assertEqual(len(bw.group_boxes([(0, 0, 10, 10), (15, 0, 10, 10), (200, 200, 5, 5)], pad=4, gap=8)), 2)
