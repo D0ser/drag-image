@@ -199,6 +199,7 @@ private final class BgJob {
     let regions: [[Int]]
     let outputFormat: String
     var previewPath: String?
+    var engine = ""
     var cancelled = false
     var onStart: (() -> Void)?
     var onProgress: ((String, Int) -> Void)?
@@ -396,6 +397,7 @@ private final class BgWorkerClient {
                     let output = evt["output"] as? String
                     let err = evt["error"] as? String
                     job.previewPath = evt["preview"] as? String
+                    job.engine = evt["engine"] as? String ?? ""
                     lastActivity = Date()
                     job.onComplete?(ok, output, err)
                     return
@@ -586,7 +588,7 @@ private final class ShelfCardView: NSView, NSDraggingSource {
     func refreshDisplay() {
         nameLabel.stringValue = URL(fileURLWithPath: item.filePath).lastPathComponent
         thumbView.image = NSImage(contentsOfFile: item.previewPath ?? item.filePath)
-        let badge = controller?.buildModeBadge(bg: item.activeBgMode, enh: item.activeEnhanceMode) ?? ""
+        let badge = controller?.buildModeBadge(bg: item.activeBgMode, enh: item.activeEnhanceMode, fmt: item.activeOutputFormat) ?? ""
         if badge.isEmpty {
             badgeLabel.isHidden = true
         } else {
@@ -756,6 +758,7 @@ private final class WatermarkCanvasView: NSView {
 private final class WatermarkEditorWindow: NSWindow {
     private let canvas: WatermarkCanvasView
     private let onConfirm: ([[Int]]) -> Void
+    var onClosed: (() -> Void)?
 
     init?(imagePath: String, originalSize: CGSize, existing: [[Int]], onConfirm: @escaping ([[Int]]) -> Void) {
         guard let img = NSImage(contentsOfFile: imagePath), img.size.width > 0, img.size.height > 0 else { return nil }
@@ -814,13 +817,21 @@ private final class WatermarkEditorWindow: NSWindow {
         close()
     }
 
+    override func close() {
+        // Last strong ref may drop inside onClosed: don't touch self after it
+        let cb = onClosed
+        onClosed = nil
+        super.close()
+        cb?()
+    }
+
     @objc private func onApply() {
         let ir = canvas.imageRect
         let regions = canvas.newRects
             .map { viewRectToImageRect($0, viewImageRect: ir, originalSize: canvas.originalSize) }
             .filter { $0[2] > 0 && $0[3] > 0 }
-        close()
         if !regions.isEmpty { onConfirm(regions) }
+        close()
     }
 }
 
@@ -1125,10 +1136,12 @@ private final class ShelfController: NSObject {
         return items.compactMap { FileManager.default.fileExists(atPath: $0.filePath) ? URL(fileURLWithPath: $0.filePath) : nil }
     }
 
-    func buildModeBadge(bg: String, enh: String) -> String {
+    func buildModeBadge(bg: String, enh: String, fmt: String) -> String {
+        let svg = fmt == "svg"
         var base = ""
-        if bg == "transparent" { base = "PNG" }
-        else if bg == "white" { base = "BLANCO" }
+        if bg == "transparent" { base = svg ? "SVG" : "PNG" }
+        else if bg == "white" { base = svg ? "BLANCO SVG" : "BLANCO" }
+        else if svg { base = "SVG" }
         if enh != "off" {
             let up = enh.uppercased()
             return base.isEmpty ? "HD \(up)" : "\(base) \(up)"
@@ -1212,24 +1225,28 @@ private final class ShelfController: NSObject {
         guard let size = orientedPixelSize(item.originalPath),
               let editor = WatermarkEditorWindow(imagePath: item.previewPath ?? item.filePath, originalSize: size, existing: item.regions, onConfirm: { [weak self] new in
                   guard let self = self, !item.disposed else { return }
-                  item.regions += new
-                  self.startProcessing(item: item, bgMode: item.activeBgMode, enhanceMode: item.activeEnhanceMode, watermarkMode: item.activeWatermarkMode, outputFormat: item.activeOutputFormat)
+                  // item.regions adopts these only once the job succeeds (see startProcessing)
+                  self.startProcessing(item: item, bgMode: item.activeBgMode, enhanceMode: item.activeEnhanceMode, watermarkMode: item.activeWatermarkMode, outputFormat: item.activeOutputFormat, regions: item.regions + new)
               }) else {
             footerLabel?.stringValue = "No se pudo abrir la imagen para marcar"
             return
         }
         wmEditor?.close()
         wmEditor = editor
+        // Release the window, image and item once it closes (Cancel, Borrar marcas or the title-bar button)
+        editor.onClosed = { [weak self, weak editor] in
+            if let self = self, self.wmEditor === editor { self.wmEditor = nil }
+        }
         NSApp.activate(ignoringOtherApps: true)
         editor.makeKeyAndOrderFront(nil)
     }
 
-    private func startProcessing(item: ShelfItem, bgMode: String, enhanceMode: String, watermarkMode: String, outputFormat: String) {
+    private func startProcessing(item: ShelfItem, bgMode: String, enhanceMode: String, watermarkMode: String, outputFormat: String, regions newRegions: [[Int]]? = nil) {
         let bg = normalizeBgMode(bgMode)
         let enh = normalizeEnhanceMode(enhanceMode)
         let wm = normalizeWatermarkMode(watermarkMode)
         let fmt = normalizeOutputFormat(outputFormat)
-        let regions = item.regions
+        let regions = newRegions ?? item.regions
         item.activeJob?.cancelled = true
 
         if bg == "original" && enh == "off" && wm == "off" && fmt == "png" && regions.isEmpty {
@@ -1248,6 +1265,7 @@ private final class ShelfController: NSObject {
         if let cached = item.cachedOutputs[cacheKey], FileManager.default.fileExists(atPath: cached) {
             item.filePath = cached
             item.previewPath = item.cachedPreviews[cacheKey]
+            item.regions = regions
             item.activeBgMode = bg
             item.activeEnhanceMode = enh
             item.activeWatermarkMode = wm
@@ -1301,13 +1319,16 @@ private final class ShelfController: NSObject {
                     item.cachedPreviews[cacheKey] = job.previewPath
                     item.filePath = p
                     item.previewPath = job.previewPath
+                    item.regions = regions
                     item.activeBgMode = bg
                     item.activeEnhanceMode = enh
                     item.activeWatermarkMode = wm
                     item.activeOutputFormat = fmt
                     item.cardView?.setProgress(busy: false, text: "", pct: 0)
                     item.cardView?.refreshDisplay()
-                    self.footerLabel?.stringValue = "¡Listo! Arrastra la miniatura a tu editor"
+                    self.footerLabel?.stringValue = job.engine.contains("wm:none")
+                        ? "No se detectó texto; usa «Marcar marca de agua…»"
+                        : "¡Listo! Arrastra la miniatura a tu editor"
                 } else {
                     item.cardView?.setProgress(busy: false, text: "", pct: 0)
                     self.footerLabel?.stringValue = err ?? "Error procesando; usando Original"

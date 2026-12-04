@@ -60,6 +60,7 @@ typedef struct {
     char *output_path;
     char *preview_path;
     char *error_msg;
+    char *engine;
     char *stage;
     int pct;
     ShelfItem *item;
@@ -102,7 +103,7 @@ static GPtrArray *g_items = NULL;
 static int g_updating_mode_ui = 0;
 
 static void start_processing(ShelfItem *item, const char *target_bg, const char *target_enh,
-                             const char *target_wm, const char *target_fmt);
+                             const char *target_wm, const char *target_fmt, GArray *regions);
 static void remove_shelf_item(ShelfItem *item);
 static void clear_shelf_items(void);
 static void update_shelf_chrome(void);
@@ -507,6 +508,12 @@ static void refresh_card_display(ShelfItem *item) {
     }
 }
 
+static void adopt_regions(ShelfItem *item, GArray *regions) {
+    if (regions == item->regions) return;
+    g_array_set_size(item->regions, 0);
+    g_array_append_vals(item->regions, regions->data, regions->len);
+}
+
 static gboolean on_job_complete_idle(gpointer data) {
     JobUiUpdate *u = (JobUiUpdate *)data;
     ShelfItem *item = u->item;
@@ -533,9 +540,12 @@ static gboolean on_job_complete_idle(gpointer data) {
             item->active_wm = g_strdup(j->wm_mode);
             g_free(item->active_format);
             item->active_format = g_strdup(j->out_format);
+            adopt_regions(item, j->regions);
             refresh_card_display(item);
             if (g_footer_label) {
-                gtk_label_set_text(GTK_LABEL(g_footer_label), "¡Listo! Arrastra la miniatura a tu editor");
+                gtk_label_set_text(GTK_LABEL(g_footer_label), (u->engine && strstr(u->engine, "wm:none"))
+                    ? "No se detectó texto; usa «Marcar marca de agua…»"
+                    : "¡Listo! Arrastra la miniatura a tu editor");
             }
         } else if (g_footer_label) {
             gtk_label_set_text(GTK_LABEL(g_footer_label), u->error_msg ? u->error_msg : "Error procesando; usando Original");
@@ -547,6 +557,7 @@ static gboolean on_job_complete_idle(gpointer data) {
     g_free(u->output_path);
     g_free(u->preview_path);
     g_free(u->error_msg);
+    g_free(u->engine);
     g_free(u);
     return G_SOURCE_REMOVE;
 }
@@ -561,7 +572,8 @@ static void post_progress(BgJob *job, const char *stage, int pct) {
     g_idle_add(on_job_progress_idle, u);
 }
 
-static void post_complete(BgJob *job, int ok, const char *output_path, const char *preview_path, const char *err_msg) {
+static void post_complete(BgJob *job, int ok, const char *output_path, const char *preview_path, const char *err_msg,
+                          const char *engine) {
     if (!g_has_display) {
         free_bg_job(job);
         return;
@@ -571,6 +583,7 @@ static void post_complete(BgJob *job, int ok, const char *output_path, const cha
     u->output_path = output_path ? g_strdup(output_path) : NULL;
     u->preview_path = (preview_path && *preview_path) ? g_strdup(preview_path) : NULL;
     u->error_msg = err_msg ? g_strdup(err_msg) : NULL;
+    u->engine = g_strdup(engine);
     u->item = job->item;
     u->job = job;
     g_idle_add(on_job_complete_idle, u);
@@ -593,13 +606,13 @@ static void *py_worker_loop(void *arg) {
         pthread_mutex_unlock(&g_queue_lock);
 
         if (job->cancelled) {
-            post_complete(job, 0, NULL, NULL, NULL);
+            post_complete(job, 0, NULL, NULL, NULL, NULL);
             continue;
         }
 
         char *start_err = NULL;
         if (!ensure_py_worker(&start_err)) {
-            post_complete(job, 0, NULL, NULL, start_err);
+            post_complete(job, 0, NULL, NULL, start_err, NULL);
             g_free(start_err);
             continue;
         }
@@ -673,7 +686,8 @@ static void *py_worker_loop(void *arg) {
                         const char *outp = (ok && json_object_has_member(obj, "output")) ? json_object_get_string_member(obj, "output") : NULL;
                         const char *prev = (ok && json_object_has_member(obj, "preview")) ? json_object_get_string_member(obj, "preview") : NULL;
                         const char *em = (!ok && json_object_has_member(obj, "error")) ? json_object_get_string_member(obj, "error") : NULL;
-                        post_complete(job, ok, outp, prev, em);
+                        const char *eng = (ok && json_object_has_member(obj, "engine")) ? json_object_get_string_member(obj, "engine") : NULL;
+                        post_complete(job, ok, outp, prev, em, eng);
                         finished = 1;
                         g_object_unref(parser);
                         break;
@@ -685,7 +699,7 @@ static void *py_worker_loop(void *arg) {
 
         if (!finished) {
             stop_py_worker();
-            post_complete(job, 0, NULL, NULL, "El proceso de IA se cerro inesperadamente");
+            post_complete(job, 0, NULL, NULL, "El proceso de IA se cerro inesperadamente", NULL);
         }
     }
     stop_py_worker();
@@ -783,26 +797,26 @@ static void on_menu_bg_selected(GtkMenuItem *mi, gpointer data) {
     (void)mi;
     ShelfItem *item = (ShelfItem *)g_object_get_data(G_OBJECT(mi), "item");
     const char *mode = (const char *)data;
-    if (item && !item->disposed) start_processing(item, mode, item->active_enhance, item->active_wm, item->active_format);
+    if (item && !item->disposed) start_processing(item, mode, item->active_enhance, item->active_wm, item->active_format, NULL);
 }
 
 static void on_menu_enh_selected(GtkMenuItem *mi, gpointer data) {
     (void)mi;
     ShelfItem *item = (ShelfItem *)g_object_get_data(G_OBJECT(mi), "item");
     const char *enh = (const char *)data;
-    if (item && !item->disposed) start_processing(item, item->active_bg, enh, item->active_wm, item->active_format);
+    if (item && !item->disposed) start_processing(item, item->active_bg, enh, item->active_wm, item->active_format, NULL);
 }
 
 static void on_menu_wm_selected(GtkMenuItem *mi, gpointer data) {
     ShelfItem *item = (ShelfItem *)g_object_get_data(G_OBJECT(mi), "item");
     const char *wm = (const char *)data;
-    if (item && !item->disposed) start_processing(item, item->active_bg, item->active_enhance, wm, item->active_format);
+    if (item && !item->disposed) start_processing(item, item->active_bg, item->active_enhance, wm, item->active_format, NULL);
 }
 
 static void on_menu_fmt_selected(GtkMenuItem *mi, gpointer data) {
     ShelfItem *item = (ShelfItem *)g_object_get_data(G_OBJECT(mi), "item");
     const char *fmt = (const char *)data;
-    if (item && !item->disposed) start_processing(item, item->active_bg, item->active_enhance, item->active_wm, fmt);
+    if (item && !item->disposed) start_processing(item, item->active_bg, item->active_enhance, item->active_wm, fmt, NULL);
 }
 
 // --- Watermark region editor ---
@@ -1046,8 +1060,11 @@ static void open_watermark_editor(ShelfItem *item) {
         if (it == item && !it->disposed && g_strcmp0(it->original_path, orig_path) == 0) alive = TRUE;
     }
     if (alive && added->len > 0) {
-        g_array_append_vals(item->regions, added->data, added->len);
-        start_processing(item, item->active_bg, item->active_enhance, item->active_wm, item->active_format);
+        GArray *regions = g_array_sized_new(FALSE, FALSE, sizeof(WmRegion), item->regions->len + added->len);
+        g_array_append_vals(regions, item->regions->data, item->regions->len);
+        g_array_append_vals(regions, added->data, added->len);
+        start_processing(item, item->active_bg, item->active_enhance, item->active_wm, item->active_format, regions);
+        g_array_unref(regions);
     }
 
     g_array_unref(added);
@@ -1192,14 +1209,16 @@ static void set_item_active(ShelfItem *item, const char *path, const char *previ
     refresh_card_display(item);
 }
 
+// regions: the set to render (NULL = item->regions); the item adopts it only once that output exists
 static void start_processing(ShelfItem *item, const char *target_bg, const char *target_enh,
-                             const char *target_wm, const char *target_fmt) {
+                             const char *target_wm, const char *target_fmt, GArray *regions) {
     if (!item || item->disposed) return;
+    if (!regions) regions = item->regions;
     const char *bg = normalize_bg_mode(target_bg);
     const char *enh = normalize_enhance_mode(target_enh);
     const char *wm = normalize_watermark_mode(target_wm);
     const char *fmt = normalize_output_format(target_fmt);
-    guint n_regions = item->regions ? item->regions->len : 0;
+    guint n_regions = regions ? regions->len : 0;
 
     if (item->active_job) {
         item->active_job->cancelled = 1;
@@ -1212,10 +1231,11 @@ static void start_processing(ShelfItem *item, const char *target_bg, const char 
         return;
     }
 
-    char *cache_key = build_cache_key(bg, enh, wm, fmt, item->regions);
+    char *cache_key = build_cache_key(bg, enh, wm, fmt, regions);
     const char *cached = (const char *)g_hash_table_lookup(item->cached_outputs, cache_key);
     if (cached && g_file_test(cached, G_FILE_TEST_EXISTS)) {
         const char *cached_prev = (const char *)g_hash_table_lookup(item->cached_previews, cache_key);
+        adopt_regions(item, regions);
         set_item_active(item, cached, cached_prev, bg, enh, wm, fmt);
         g_free(cache_key);
         return;
@@ -1256,7 +1276,7 @@ static void start_processing(ShelfItem *item, const char *target_bg, const char 
     job->wm_mode = g_strdup(wm);
     job->out_format = g_strdup(fmt);
     job->regions = g_array_sized_new(FALSE, FALSE, sizeof(WmRegion), n_regions);
-    if (n_regions > 0) g_array_append_vals(job->regions, item->regions->data, n_regions);
+    if (n_regions > 0) g_array_append_vals(job->regions, regions->data, n_regions);
     job->item = item;
 
     item->active_job = job;
@@ -1362,7 +1382,7 @@ static void add_file_to_shelf(const char *path, const char *req_bg, const char *
     const char *fmt = normalize_output_format(req_fmt);
     if (g_strcmp0(bg, "original") != 0 || g_strcmp0(enh, "off") != 0 ||
         g_strcmp0(wm, "off") != 0 || g_strcmp0(fmt, "png") != 0) {
-        start_processing(item, bg, enh, wm, fmt);
+        start_processing(item, bg, enh, wm, fmt, NULL);
     }
 }
 
@@ -1487,7 +1507,7 @@ static void ensure_shelf_window(void) {
 
     GtkCssProvider *css = gtk_css_provider_new();
     const char *style =
-        "window { background-color: rgba(16, 18, 26, 0.90); border: 1px solid rgba(255,255,255,0.22); border-radius: 14px; color: #f8fafc; }"
+        "window, dialog { background-color: rgba(16, 18, 26, 0.90); border: 1px solid rgba(255,255,255,0.22); border-radius: 14px; color: #f8fafc; }"
         ".glass-card { background-color: rgba(255,255,255,0.07); border: 1px solid rgba(255,255,255,0.16); border-radius: 12px; }"
         ".mode-pill { background-color: rgba(255,255,255,0.08); color: #cbd5e1; border-radius: 999px; padding: 3px 8px; border: 1px solid rgba(255,255,255,0.12); font-size: 11px; font-weight: bold; }"
         ".mode-pill:checked { background-color: #0a84ff; color: #ffffff; border-color: rgba(255,255,255,0.35); }"

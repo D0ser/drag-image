@@ -596,6 +596,7 @@ namespace DragImageHelper
             public string OutputFormat;
             // PNG preview the worker writes next to an SVG output
             public string PreviewPath;
+            public string Engine;
             public volatile bool Cancelled;
             public DateTime StartedUtc;
             public Action OnStart;
@@ -872,6 +873,7 @@ namespace DragImageHelper
                                 string output = GetString(evt, "output");
                                 string err = GetString(evt, "error");
                                 job.PreviewPath = GetString(evt, "preview");
+                                job.Engine = GetString(evt, "engine");
                                 object elapsedObj;
                                 if (ok && evt.TryGetValue("elapsed", out elapsedObj) && elapsedObj != null)
                                 {
@@ -3769,6 +3771,12 @@ namespace DragImageHelper
                 }
             }
 
+            private static void AdoptRegions(ShelfItem item, List<int[]> regions)
+            {
+                item.Regions.Clear();
+                item.Regions.AddRange(regions);
+            }
+
             private void OpenWatermarkEditor(ShelfItem item)
             {
                 if (item == null || item.Disposed) return;
@@ -3790,11 +3798,13 @@ namespace DragImageHelper
                 }
                 // Item may have been removed (e.g. host cleared the shelf) while the dialog was open
                 if (item.Disposed || added.Count == 0) return;
-                item.Regions.AddRange(added);
-                StartProcessing(item, item.ActiveMode, item.ActiveEnhance, item.ActiveWatermark, item.ActiveFormat);
+                // item.Regions adopts these only once the job succeeds (see StartProcessing)
+                List<int[]> regions = new List<int[]>(item.Regions);
+                regions.AddRange(added);
+                StartProcessing(item, item.ActiveMode, item.ActiveEnhance, item.ActiveWatermark, item.ActiveFormat, regions);
             }
 
-            private void StartProcessing(ShelfItem item, string targetBg, string targetEnhance, string targetWm, string targetFmt)
+            private void StartProcessing(ShelfItem item, string targetBg, string targetEnhance, string targetWm, string targetFmt, List<int[]> newRegions = null)
             {
                 if (item == null || item.Disposed)
                 {
@@ -3805,7 +3815,7 @@ namespace DragImageHelper
                 string enh = NormalizeEnhanceMode(targetEnhance);
                 string wm = NormalizeWatermarkMode(targetWm);
                 string fmt = NormalizeOutputFormat(targetFmt);
-                List<int[]> regions = new List<int[]>(item.Regions);
+                List<int[]> regions = new List<int[]>(newRegions ?? item.Regions);
                 if (item.ActiveJob != null)
                 {
                     item.ActiveJob.Cancelled = true;
@@ -3827,6 +3837,7 @@ namespace DragImageHelper
                 {
                     string cachedPreview;
                     item.CachedPreviews.TryGetValue(cacheKey, out cachedPreview);
+                    AdoptRegions(item, regions);
                     SwitchItemToFile(item, cachedPath, bg, enh, wm, fmt, cachedPreview, BuildModeBadge(bg, enh, fmt), bg == "transparent", true);
                     UpdateModeHint();
                     return;
@@ -3942,8 +3953,13 @@ namespace DragImageHelper
                             {
                                 item.CachedOutputs[cacheKey] = outputPath;
                                 item.CachedPreviews[cacheKey] = job.PreviewPath;
+                                AdoptRegions(item, regions);
                                 SwitchItemToFile(item, outputPath, bg, enh, wm, fmt, job.PreviewPath, BuildModeBadge(bg, enh, fmt), bg == "transparent", true);
-                                if (!HasActiveJobs())
+                                if ((job.Engine ?? string.Empty).Contains("wm:none"))
+                                {
+                                    SetStatusText("No se detectó texto; usa «Marcar marca de agua…»");
+                                }
+                                else if (!HasActiveJobs())
                                 {
                                     SetStatusText("¡Listo! Arrastra la miniatura a tu editor");
                                 }
