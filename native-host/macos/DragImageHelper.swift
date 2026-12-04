@@ -23,6 +23,16 @@ private func normalizeEnhanceMode(_ mode: String?) -> String {
     return "off"
 }
 
+private func normalizeWatermarkMode(_ mode: String?) -> String {
+    let clean = (mode ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+    return clean == "auto" ? "auto" : "off"
+}
+
+private func normalizeOutputFormat(_ format: String?) -> String {
+    let clean = (format ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+    return clean == "svg" ? "svg" : "png"
+}
+
 private func sendNativeMessage(_ payload: [String: Any]) {
     guard let jsonData = try? JSONSerialization.data(withJSONObject: payload, options: []) else {
         return
@@ -184,17 +194,24 @@ private final class BgJob {
     let outputPath: String
     let mode: String
     let enhanceMode: String
+    let watermarkMode: String
+    let regions: [[Int]]
+    let outputFormat: String
+    var previewPath: String?
     var cancelled = false
     var onStart: (() -> Void)?
     var onProgress: ((String, Int) -> Void)?
     var onComplete: ((Bool, String?, String?) -> Void)?
 
-    init(id: String, inputPath: String, outputPath: String, mode: String, enhanceMode: String) {
+    init(id: String, inputPath: String, outputPath: String, mode: String, enhanceMode: String, watermarkMode: String, regions: [[Int]], outputFormat: String) {
         self.id = id
         self.inputPath = inputPath
         self.outputPath = outputPath
         self.mode = mode
         self.enhanceMode = enhanceMode
+        self.watermarkMode = watermarkMode
+        self.regions = regions
+        self.outputFormat = outputFormat
     }
 }
 
@@ -338,7 +355,10 @@ private final class BgWorkerClient {
             "input": job.inputPath,
             "output": job.outputPath,
             "mode": job.mode,
-            "enhance": job.enhanceMode
+            "enhance": job.enhanceMode,
+            "watermark": job.watermarkMode,
+            "regions": job.regions,
+            "format": job.outputFormat
         ]
         guard let reqData = try? JSONSerialization.data(withJSONObject: req, options: []),
               var lineStr = String(data: reqData, encoding: .utf8) else {
@@ -374,6 +394,7 @@ private final class BgWorkerClient {
                     let ok = evt["ok"] as? Bool ?? false
                     let output = evt["output"] as? String
                     let err = evt["error"] as? String
+                    job.previewPath = evt["preview"] as? String
                     lastActivity = Date()
                     job.onComplete?(ok, output, err)
                     return
@@ -410,7 +431,13 @@ private final class ShelfItem {
     var filePath: String
     var activeBgMode = "original"
     var activeEnhanceMode = "off"
+    var activeWatermarkMode = "off"
+    var activeOutputFormat = "png"
+    var regions: [[Int]] = []
+    // PNG shown as thumbnail when filePath is an SVG
+    var previewPath: String?
     var cachedOutputs: [String: String] = [:]
+    var cachedPreviews: [String: String] = [:]
     var activeJob: BgJob?
     var disposed = false
     weak var cardView: ShelfCardView?
@@ -557,7 +584,7 @@ private final class ShelfCardView: NSView, NSDraggingSource {
 
     func refreshDisplay() {
         nameLabel.stringValue = URL(fileURLWithPath: item.filePath).lastPathComponent
-        thumbView.image = NSImage(contentsOfFile: item.filePath)
+        thumbView.image = NSImage(contentsOfFile: item.previewPath ?? item.filePath)
         let badge = controller?.buildModeBadge(bg: item.activeBgMode, enh: item.activeEnhanceMode) ?? ""
         if badge.isEmpty {
             badgeLabel.isHidden = true
@@ -621,7 +648,7 @@ private final class DropContainerView: NSView {
             return false
         }
         for url in urls {
-            controller?.addFile(url.path, bgMode: controller?.currentBgMode ?? "original", enhanceMode: controller?.currentEnhanceMode ?? "off")
+            controller?.addFile(url.path, bgMode: controller?.currentBgMode ?? "original", enhanceMode: controller?.currentEnhanceMode ?? "off", watermarkMode: controller?.currentWatermarkMode ?? "off", outputFormat: controller?.currentOutputFormat ?? "png")
         }
         return !urls.isEmpty
     }
@@ -630,11 +657,15 @@ private final class DropContainerView: NSView {
 private final class ShelfController: NSObject {
     var currentBgMode = "original"
     var currentEnhanceMode = "off"
+    var currentWatermarkMode = "off"
+    var currentOutputFormat = "png"
     let worker = BgWorkerClient()
 
     private var panel: NSPanel?
     private var bgSegment: NSSegmentedControl?
     private var enhSegment: NSSegmentedControl?
+    private var wmSegment: NSSegmentedControl?
+    private var fmtSegment: NSSegmentedControl?
     private var countLabel: NSTextField?
     private var footerLabel: NSTextField?
     private var emptyLabel: NSTextField?
@@ -645,7 +676,7 @@ private final class ShelfController: NSObject {
         if panel != nil { return }
 
         let width: CGFloat = 356
-        let height: CGFloat = 362
+        let height: CGFloat = 392
         let p = NSPanel(
             contentRect: NSRect(x: 200, y: 200, width: width, height: height),
             styleMask: [.borderless, .nonactivatingPanel],
@@ -718,11 +749,22 @@ private final class ShelfController: NSObject {
         enhSegment = enhSeg
         dropRoot.addSubview(enhSeg)
 
+        let half = (width - 32) / 2
+        let wmSeg = NSSegmentedControl(labels: ["Marca Off", "Marca Auto"], trackingMode: .selectOne, target: self, action: #selector(onWatermarkSegmentChanged(_:)))
+        wmSeg.frame = NSRect(x: 12, y: height - 132, width: half, height: 24)
+        wmSegment = wmSeg
+        dropRoot.addSubview(wmSeg)
+
+        let fmtSeg = NSSegmentedControl(labels: ["PNG", "SVG"], trackingMode: .selectOne, target: self, action: #selector(onFormatSegmentChanged(_:)))
+        fmtSeg.frame = NSRect(x: 20 + half, y: height - 132, width: half, height: 24)
+        fmtSegment = fmtSeg
+        dropRoot.addSubview(fmtSeg)
+
         // Scroll grid
-        let scroll = NSScrollView(frame: NSRect(x: 10, y: 32, width: width - 20, height: height - 142))
+        let scroll = NSScrollView(frame: NSRect(x: 10, y: 32, width: width - 20, height: height - 172))
         scroll.drawsBackground = false
         scroll.hasVerticalScroller = true
-        let doc = NSView(frame: NSRect(x: 0, y: 0, width: width - 20, height: height - 142))
+        let doc = NSView(frame: NSRect(x: 0, y: 0, width: width - 20, height: height - 172))
         scroll.documentView = doc
         gridContainer = doc
         dropRoot.addSubview(scroll)
@@ -778,9 +820,23 @@ private final class ShelfController: NSObject {
         }
     }
 
-    func setModesFromHost(bgMode: String?, enhanceMode: String?) {
+    @objc private func onWatermarkSegmentChanged(_ sender: NSSegmentedControl) {
+        currentWatermarkMode = sender.selectedSegment == 1 ? "auto" : "off"
+        sendNativeMessage(["type": "WATERMARK_MODE_CHANGED", "watermarkMode": currentWatermarkMode])
+        updateModeHint()
+    }
+
+    @objc private func onFormatSegmentChanged(_ sender: NSSegmentedControl) {
+        currentOutputFormat = sender.selectedSegment == 1 ? "svg" : "png"
+        sendNativeMessage(["type": "OUTPUT_FORMAT_CHANGED", "outputFormat": currentOutputFormat])
+        updateModeHint()
+    }
+
+    func setModesFromHost(bgMode: String?, enhanceMode: String?, watermarkMode: String? = nil, outputFormat: String? = nil) {
         if let bg = bgMode { currentBgMode = normalizeBgMode(bg) }
         if let enh = enhanceMode { currentEnhanceMode = normalizeEnhanceMode(enh) }
+        if let wm = watermarkMode { currentWatermarkMode = normalizeWatermarkMode(wm) }
+        if let fmt = outputFormat { currentOutputFormat = normalizeOutputFormat(fmt) }
         syncModeSegments()
         updateModeHint()
     }
@@ -790,15 +846,17 @@ private final class ShelfController: NSObject {
         bgSegment?.selectedSegment = bgIdx
         let enhIdx = currentEnhanceMode == "1x" ? 1 : (currentEnhanceMode == "2x" ? 2 : (currentEnhanceMode == "4x" ? 3 : 0))
         enhSegment?.selectedSegment = enhIdx
+        wmSegment?.selectedSegment = currentWatermarkMode == "auto" ? 1 : 0
+        fmtSegment?.selectedSegment = currentOutputFormat == "svg" ? 1 : 0
     }
 
     private func updateModeHint() {
-        if currentBgMode == "original" && currentEnhanceMode == "off" {
+        if currentBgMode == "original" && currentEnhanceMode == "off" && currentWatermarkMode == "off" && currentOutputFormat == "png" {
             footerLabel?.stringValue = "Arrastra cualquier miniatura a tu editor favorito"
         } else if !isBgAvailable() {
             footerLabel?.stringValue = "python3/rembg no detectado; usando Original"
         } else {
-            footerLabel?.stringValue = "Modo activo: \(currentBgMode) | IA: \(currentEnhanceMode)"
+            footerLabel?.stringValue = "Modo activo: \(currentBgMode) | IA: \(currentEnhanceMode) | Marca: \(currentWatermarkMode) | \(currentOutputFormat.uppercased())"
         }
     }
 
@@ -832,7 +890,7 @@ private final class ShelfController: NSObject {
         }
     }
 
-    func addFile(_ path: String, bgMode: String, enhanceMode: String) {
+    func addFile(_ path: String, bgMode: String, enhanceMode: String, watermarkMode: String, outputFormat: String) {
         guard FileManager.default.fileExists(atPath: path) else { return }
         if items.contains(where: { $0.originalPath == path || $0.filePath == path }) {
             return
@@ -847,8 +905,10 @@ private final class ShelfController: NSObject {
 
         let bg = normalizeBgMode(bgMode)
         let enh = normalizeEnhanceMode(enhanceMode)
-        if (bg != "original" || enh != "off") && isBgAvailable() {
-            startProcessing(item: item, bgMode: bg, enhanceMode: enh)
+        let wm = normalizeWatermarkMode(watermarkMode)
+        let fmt = normalizeOutputFormat(outputFormat)
+        if (bg != "original" || enh != "off" || wm != "off" || fmt != "png") && isBgAvailable() {
+            startProcessing(item: item, bgMode: bg, enhanceMode: enh, watermarkMode: wm, outputFormat: fmt)
         }
     }
 
@@ -925,6 +985,28 @@ private final class ShelfController: NSObject {
             menu.addItem(mi)
         }
         menu.addItem(.separator())
+        let wmChoices: [(String, String)] = [("Marca de agua: Off", "off"), ("Marca de agua: Auto", "auto")]
+        for (title, val) in wmChoices {
+            let mi = NSMenuItem(title: title, action: #selector(onContextAction(_:)), keyEquivalent: "")
+            mi.target = self
+            mi.representedObject = [item, "wm", val]
+            mi.state = (item.activeWatermarkMode == val) ? .on : .off
+            menu.addItem(mi)
+        }
+        // Region editor lands in Task 9; nil action keeps it disabled
+        let mark = NSMenuItem(title: "Marcar marca de agua…", action: nil, keyEquivalent: "")
+        mark.isEnabled = false
+        menu.addItem(mark)
+        menu.addItem(.separator())
+        let fmtChoices: [(String, String)] = [("Formato: PNG", "png"), ("Formato: SVG", "svg")]
+        for (title, val) in fmtChoices {
+            let mi = NSMenuItem(title: title, action: #selector(onContextAction(_:)), keyEquivalent: "")
+            mi.target = self
+            mi.representedObject = [item, "fmt", val]
+            mi.state = (item.activeOutputFormat == val) ? .on : .off
+            menu.addItem(mi)
+        }
+        menu.addItem(.separator())
         let rm = NSMenuItem(title: "Quitar del estante", action: #selector(onContextAction(_:)), keyEquivalent: "")
         rm.target = self
         rm.representedObject = [item, "rm", ""]
@@ -943,31 +1025,44 @@ private final class ShelfController: NSObject {
         if kind == "rm" {
             removeItem(item)
         } else if kind == "bg" {
-            startProcessing(item: item, bgMode: val, enhanceMode: item.activeEnhanceMode)
+            startProcessing(item: item, bgMode: val, enhanceMode: item.activeEnhanceMode, watermarkMode: item.activeWatermarkMode, outputFormat: item.activeOutputFormat)
         } else if kind == "enh" {
-            startProcessing(item: item, bgMode: item.activeBgMode, enhanceMode: val)
+            startProcessing(item: item, bgMode: item.activeBgMode, enhanceMode: val, watermarkMode: item.activeWatermarkMode, outputFormat: item.activeOutputFormat)
+        } else if kind == "wm" {
+            startProcessing(item: item, bgMode: item.activeBgMode, enhanceMode: item.activeEnhanceMode, watermarkMode: val, outputFormat: item.activeOutputFormat)
+        } else if kind == "fmt" {
+            startProcessing(item: item, bgMode: item.activeBgMode, enhanceMode: item.activeEnhanceMode, watermarkMode: item.activeWatermarkMode, outputFormat: val)
         }
     }
 
-    private func startProcessing(item: ShelfItem, bgMode: String, enhanceMode: String) {
+    private func startProcessing(item: ShelfItem, bgMode: String, enhanceMode: String, watermarkMode: String, outputFormat: String) {
         let bg = normalizeBgMode(bgMode)
         let enh = normalizeEnhanceMode(enhanceMode)
+        let wm = normalizeWatermarkMode(watermarkMode)
+        let fmt = normalizeOutputFormat(outputFormat)
+        let regions = item.regions
         item.activeJob?.cancelled = true
 
-        if bg == "original" && enh == "off" {
+        if bg == "original" && enh == "off" && wm == "off" && fmt == "png" && regions.isEmpty {
             item.filePath = item.originalPath
+            item.previewPath = nil
             item.activeBgMode = "original"
             item.activeEnhanceMode = "off"
+            item.activeWatermarkMode = "off"
+            item.activeOutputFormat = "png"
             item.cardView?.setProgress(busy: false, text: "", pct: 0)
             item.cardView?.refreshDisplay()
             return
         }
 
-        let cacheKey = "\(bg)|\(enh)"
+        let cacheKey = "\(bg)|\(enh)|\(wm)|\(fmt)|\(regions.hashValue)"
         if let cached = item.cachedOutputs[cacheKey], FileManager.default.fileExists(atPath: cached) {
             item.filePath = cached
+            item.previewPath = item.cachedPreviews[cacheKey]
             item.activeBgMode = bg
             item.activeEnhanceMode = enh
+            item.activeWatermarkMode = wm
+            item.activeOutputFormat = fmt
             item.cardView?.setProgress(busy: false, text: "", pct: 0)
             item.cardView?.refreshDisplay()
             return
@@ -977,12 +1072,14 @@ private final class ShelfController: NSObject {
         try? FileManager.default.createDirectory(at: outDir, withIntermediateDirectories: true, attributes: nil)
         let baseName = URL(fileURLWithPath: item.originalPath).deletingPathExtension().lastPathComponent
         var suffix = ""
+        if wm != "off" || !regions.isEmpty { suffix += "_limpia" }
         if bg == "white" { suffix += "_blanco" }
         else if bg == "transparent" { suffix += "_transparente" }
         if enh != "off" { suffix += "_\(enh)" }
-        let outPath = outDir.appendingPathComponent("\(baseName)\(suffix).png").path
+        if fmt == "svg" { suffix += "_vector" }
+        let outPath = outDir.appendingPathComponent("\(baseName)\(suffix).\(fmt)").path
 
-        let job = BgJob(id: UUID().uuidString.replacingOccurrences(of: "-", with: ""), inputPath: item.originalPath, outputPath: outPath, mode: bg, enhanceMode: enh)
+        let job = BgJob(id: UUID().uuidString.replacingOccurrences(of: "-", with: ""), inputPath: item.originalPath, outputPath: outPath, mode: bg, enhanceMode: enh, watermarkMode: wm, regions: regions, outputFormat: fmt)
         item.activeJob = job
         item.cardView?.setProgress(busy: true, text: "En cola...", pct: 5)
 
@@ -999,6 +1096,8 @@ private final class ShelfController: NSObject {
                 if stage == "downloading_model" { lbl = "Descargando..." }
                 else if stage == "loading_model" || stage == "loading_enhancer" { lbl = "Cargando IA..." }
                 else if stage == "enhance" { lbl = "HD \(pct)%" }
+                else if stage == "watermark" { lbl = "Marca \(pct)%" }
+                else if stage == "wm_download" { lbl = "Descargando modelo \(pct)%" }
                 else if stage == "mask" { lbl = "Detectando..." }
                 else if stage == "compose" { lbl = "Refinando..." }
                 item.cardView?.setProgress(busy: true, text: lbl, pct: pct)
@@ -1010,9 +1109,13 @@ private final class ShelfController: NSObject {
                 if item.disposed || job.cancelled { return }
                 if ok, let p = path, FileManager.default.fileExists(atPath: p) {
                     item.cachedOutputs[cacheKey] = p
+                    item.cachedPreviews[cacheKey] = job.previewPath
                     item.filePath = p
+                    item.previewPath = job.previewPath
                     item.activeBgMode = bg
                     item.activeEnhanceMode = enh
+                    item.activeWatermarkMode = wm
+                    item.activeOutputFormat = fmt
                     item.cardView?.setProgress(busy: false, text: "", pct: 0)
                     item.cardView?.refreshDisplay()
                     self.footerLabel?.stringValue = "¡Listo! Arrastra la miniatura a tu editor"
@@ -1070,6 +1173,8 @@ private func startStdioLoop(controller: ShelfController) {
                     "platform": "macos",
                     "bgMode": controller.currentBgMode,
                     "enhanceMode": controller.currentEnhanceMode,
+                    "watermarkMode": controller.currentWatermarkMode,
+                    "outputFormat": controller.currentOutputFormat,
                     "pythonInstalled": readiness.pythonInstalled,
                     "bgAvailable": readiness.bgAvailable,
                     "hotKeyRegistered": DispatchQueue.main.sync { GlobalHotKey.registered },
@@ -1133,6 +1238,30 @@ private func startStdioLoop(controller: ShelfController) {
                     "enhanceMode": enh
                 ])
 
+            case "SET_WATERMARK_MODE":
+                let wm = normalizeWatermarkMode(msg["watermarkMode"] as? String)
+                DispatchQueue.main.async {
+                    controller.setModesFromHost(bgMode: nil, enhanceMode: nil, watermarkMode: wm)
+                }
+                sendNativeMessage([
+                    "ok": true,
+                    "type": "WATERMARK_MODE_SET",
+                    "id": reqId,
+                    "watermarkMode": wm
+                ])
+
+            case "SET_OUTPUT_FORMAT":
+                let fmt = normalizeOutputFormat(msg["outputFormat"] as? String)
+                DispatchQueue.main.async {
+                    controller.setModesFromHost(bgMode: nil, enhanceMode: nil, outputFormat: fmt)
+                }
+                sendNativeMessage([
+                    "ok": true,
+                    "type": "OUTPUT_FORMAT_SET",
+                    "id": reqId,
+                    "outputFormat": fmt
+                ])
+
             case "STAGE_FILE":
                 let filename = msg["filename"] as? String
                 let b64 = msg["base64"] as? String ?? ""
@@ -1144,6 +1273,10 @@ private func startStdioLoop(controller: ShelfController) {
                 let reqEnh = msg["enhanceMode"] as? String
                 let effectiveBg = (reqBg != nil && !reqBg!.isEmpty) ? normalizeBgMode(reqBg) : controller.currentBgMode
                 let effectiveEnh = (reqEnh != nil && !reqEnh!.isEmpty) ? normalizeEnhanceMode(reqEnh) : controller.currentEnhanceMode
+                let reqWm = msg["watermarkMode"] as? String
+                let reqFmt = msg["outputFormat"] as? String
+                let effectiveWm = (reqWm != nil && !reqWm!.isEmpty) ? normalizeWatermarkMode(reqWm) : controller.currentWatermarkMode
+                let effectiveFmt = (reqFmt != nil && !reqFmt!.isEmpty) ? normalizeOutputFormat(reqFmt) : controller.currentOutputFormat
 
                 guard let rawBytes = Data(base64Encoded: b64),
                       let stagedPath = try? stageFileToTemp(filename: filename, data: rawBytes) else {
@@ -1154,7 +1287,7 @@ private func startStdioLoop(controller: ShelfController) {
                 if addToShelf || showShelf {
                     DispatchQueue.main.async {
                         if addToShelf {
-                            controller.addFile(stagedPath, bgMode: effectiveBg, enhanceMode: effectiveEnh)
+                            controller.addFile(stagedPath, bgMode: effectiveBg, enhanceMode: effectiveEnh, watermarkMode: effectiveWm, outputFormat: effectiveFmt)
                         }
                         if showShelf {
                             controller.showShelfAt(x: x, y: y)
@@ -1169,7 +1302,9 @@ private func startStdioLoop(controller: ShelfController) {
                     "path": stagedPath,
                     "bgMode": effectiveBg,
                     "enhanceMode": effectiveEnh,
-                    "processing": (effectiveBg != "original" || effectiveEnh != "off") && isBgAvailable()
+                    "watermarkMode": effectiveWm,
+                    "outputFormat": effectiveFmt,
+                    "processing": (effectiveBg != "original" || effectiveEnh != "off" || effectiveWm != "off" || effectiveFmt != "png") && isBgAvailable()
                 ])
 
             case "SHOW_SHELF":
