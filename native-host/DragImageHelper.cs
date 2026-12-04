@@ -2635,13 +2635,14 @@ namespace DragImageHelper
                 this.TopMost = true;
                 this.StartPosition = FormStartPosition.CenterScreen;
                 this.ClientSize = new Size(600, 500);
-                this.BackColor = Color.FromArgb(22, 25, 34);
+                bool light = IsLightTheme;
+                this.BackColor = GetThemeSurfaceColor();
                 this.Font = new Font("Segoe UI", 9f, FontStyle.Regular);
 
                 _view = new PictureBox();
                 _view.Image = image;
                 _view.SizeMode = PictureBoxSizeMode.Zoom;
-                _view.BackColor = Color.FromArgb(14, 17, 26);
+                _view.BackColor = light ? Color.FromArgb(226, 232, 240) : Color.FromArgb(14, 17, 26);
                 _view.Location = new Point(12, 12);
                 _view.Size = new Size(576, 432);
                 _view.Cursor = Cursors.Cross;
@@ -2652,7 +2653,7 @@ namespace DragImageHelper
 
                 Label hint = new Label();
                 hint.Text = "Arrastra para marcar · clic en una marca nueva para quitarla";
-                hint.ForeColor = Color.FromArgb(204, 204, 204);
+                hint.ForeColor = light ? Color.FromArgb(71, 85, 105) : Color.FromArgb(148, 163, 184);
                 hint.AutoEllipsis = true;
                 hint.Location = new Point(12, 462);
                 hint.Size = new Size(340, 20);
@@ -2662,7 +2663,11 @@ namespace DragImageHelper
                 cancelBtn.DialogResult = DialogResult.Cancel;
                 cancelBtn.Location = new Point(364, 456);
                 cancelBtn.Size = new Size(96, 30);
-                cancelBtn.UseVisualStyleBackColor = true;
+                // Opaque approximations of GlassPillButton's neutral pill over the surface
+                StylePillButton(cancelBtn,
+                    light ? Color.White : Color.FromArgb(47, 49, 56),
+                    light ? Color.FromArgb(15, 23, 42) : Color.FromArgb(248, 250, 252),
+                    light ? Color.FromArgb(203, 213, 225) : Color.FromArgb(75, 78, 86));
 
                 // "Borrar marcas" = erase the watermarks: it confirms and runs the job
                 Button okBtn = new Button();
@@ -2670,7 +2675,8 @@ namespace DragImageHelper
                 okBtn.DialogResult = DialogResult.OK;
                 okBtn.Location = new Point(468, 456);
                 okBtn.Size = new Size(120, 30);
-                okBtn.UseVisualStyleBackColor = true;
+                // GlassPillButton accent (system blue)
+                StylePillButton(okBtn, Color.FromArgb(10, 132, 255), Color.White, Color.FromArgb(64, 160, 255));
 
                 this.Controls.Add(_view);
                 this.Controls.Add(hint);
@@ -2678,6 +2684,24 @@ namespace DragImageHelper
                 this.Controls.Add(okBtn);
                 this.AcceptButton = okBtn;
                 this.CancelButton = cancelBtn;
+            }
+
+            private static void StylePillButton(Button b, Color back, Color fore, Color border)
+            {
+                b.FlatStyle = FlatStyle.Flat;
+                b.BackColor = back;
+                b.ForeColor = fore;
+                b.FlatAppearance.BorderColor = border;
+                b.FlatAppearance.BorderSize = 1;
+                b.FlatAppearance.MouseOverBackColor = ControlPaint.Light(back, 0.15f);
+                b.FlatAppearance.MouseDownBackColor = ControlPaint.Dark(back, 0.05f);
+                b.Cursor = Cursors.Hand;
+            }
+
+            protected override void OnHandleCreated(EventArgs e)
+            {
+                base.OnHandleCreated(e);
+                ApplyThemeWindowAttributes(this.Handle);
             }
 
             // Same math as PictureBoxSizeMode.Zoom
@@ -2813,15 +2837,31 @@ namespace DragImageHelper
             public bool Disposed;
         }
 
+        [DllImport("dwmapi.dll")]
+        private static extern int DwmSetWindowAttribute(IntPtr hwnd, int attr, ref int attrValue, int attrSize);
+
+        private const int DWMWA_USE_IMMERSIVE_DARK_MODE = 20;
+        private const int DWMWA_WINDOW_CORNER_PREFERENCE = 33;
+        private const int DWMWCP_ROUND = 2;
+
+        // Dark/light title bar + rounded corners, shared by the shelf and the watermark editor
+        private static void ApplyThemeWindowAttributes(IntPtr hwnd)
+        {
+            try
+            {
+                int dark = IsLightTheme ? 0 : 1;
+                DwmSetWindowAttribute(hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE, ref dark, sizeof(int));
+                int round = DWMWCP_ROUND;
+                DwmSetWindowAttribute(hwnd, DWMWA_WINDOW_CORNER_PREFERENCE, ref round, sizeof(int));
+            }
+            catch (Exception)
+            {
+                // Ignore on older Windows versions
+            }
+        }
+
         private sealed class ShelfForm : Form
         {
-            [DllImport("dwmapi.dll")]
-            private static extern int DwmSetWindowAttribute(IntPtr hwnd, int attr, ref int attrValue, int attrSize);
-
-            private const int DWMWA_USE_IMMERSIVE_DARK_MODE = 20;
-            private const int DWMWA_WINDOW_CORNER_PREFERENCE = 33;
-            private const int DWMWCP_ROUND = 2;
-
             private readonly List<ShelfItem> _items = new List<ShelfItem>();
             private readonly GlassHeaderPanel _header;
             private readonly GlassModeBar _modeBar;
@@ -3255,17 +3295,7 @@ namespace DragImageHelper
 
             private void ApplyThemeWindowAttributes()
             {
-                try
-                {
-                    int dark = IsLightTheme ? 0 : 1;
-                    DwmSetWindowAttribute(this.Handle, DWMWA_USE_IMMERSIVE_DARK_MODE, ref dark, sizeof(int));
-                    int round = DWMWCP_ROUND;
-                    DwmSetWindowAttribute(this.Handle, DWMWA_WINDOW_CORNER_PREFERENCE, ref round, sizeof(int));
-                }
-                catch (Exception)
-                {
-                    // Ignore on older Windows versions
-                }
+                Program.ApplyThemeWindowAttributes(this.Handle);
             }
 
             public void ApplyTheme()
