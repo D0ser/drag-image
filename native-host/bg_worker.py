@@ -101,7 +101,7 @@ import numpy as np
 import onnxruntime as ort
 from PIL import Image, ImageFilter, ImageOps
 from rembg import new_session, remove
-from scipy.ndimage import binary_dilation, binary_fill_holes, find_objects, label as nd_label
+from scipy.ndimage import gaussian_filter, binary_dilation, binary_fill_holes, find_objects, label as nd_label
 
 _cached_gpu_id = None
 
@@ -694,6 +694,53 @@ def save_atomic_png(resultado: Image.Image, output_path: str, dpi=(MIN_OUTPUT_DP
     tmp_path = output_path + ".tmp.png"
     resultado.save(tmp_path, "PNG", compress_level=COMPRESION_PNG, dpi=dpi)
     os.replace(tmp_path, output_path)
+
+
+def group_boxes(boxes, pad: int, gap: int):
+    """Expande cada (x, y, w, h) por pad y fusiona las que quedan a menos de gap entre si."""
+    gs = [[x - pad, y - pad, x + w + pad, y + h + pad] for x, y, w, h in boxes]
+    merged = True
+    while merged:
+        merged = False
+        for i in range(len(gs)):
+            for j in range(i + 1, len(gs)):
+                a, b = gs[i], gs[j]
+                if a[0] - gap < b[2] and b[0] - gap < a[2] and a[1] - gap < b[3] and b[1] - gap < a[3]:
+                    gs[i] = [min(a[0], b[0]), min(a[1], b[1]), max(a[2], b[2]), max(a[3], b[3])]
+                    del gs[j]
+                    merged = True
+                    break
+            if merged:
+                break
+    return [(x0, y0, x1 - x0, y1 - y0) for x0, y0, x1, y1 in gs]
+
+
+def inpaint_regions(img, boxes, inpaint_fn):
+    """Rellena las cajas (x, y, w, h) trabajando en recortes de 512x512; fuera de la mascara nada cambia."""
+    W, H = img.size
+    arr = np.array(img.convert("RGBA"))
+    mask = np.zeros((H, W), dtype=bool)
+    for x, y, w, h in boxes:
+        mask[max(y, 0):max(y + h, 0), max(x, 0):max(x + w, 0)] = True
+    for gx, gy, gw, gh in group_boxes(boxes, pad=8, gap=32):
+        side = max(2 * max(gw, gh), 512)
+        ww, wh = min(side, W), min(side, H)
+        x0 = min(max(gx + gw // 2 - ww // 2, 0), W - ww)
+        y0 = min(max(gy + gh // 2 - wh // 2, 0), H - wh)
+        m = mask[y0:y0 + wh, x0:x0 + ww]
+        if not m.any():
+            continue
+        rgb = arr[y0:y0 + wh, x0:x0 + ww, :3]
+        rgb512 = np.asarray(Image.fromarray(rgb).resize((512, 512), Image.BILINEAR))
+        m512 = np.asarray(Image.fromarray(m.astype(np.uint8) * 255).resize((512, 512), Image.NEAREST))
+        res = inpaint_fn(rgb512, m512)
+        res = np.asarray(Image.fromarray(np.ascontiguousarray(res)).resize((ww, wh), Image.BICUBIC))
+        # Difuminado de 3 px; truncate=2 limita el halo a 6 px y max() deja la mascara al 100 %.
+        a = np.maximum(gaussian_filter(m.astype(np.float32), 3, truncate=2), m)[..., None]
+        mixed = np.rint(rgb * (1 - a) + res * a).astype(np.uint8)
+        arr[y0:y0 + wh, x0:x0 + ww, :3] = np.where(a > 0, mixed, rgb)
+    out = Image.fromarray(arr)
+    return out if img.mode == "RGBA" else out.convert(img.mode)
 
 
 def parse_job_options(req: dict, img_w: int, img_h: int):
