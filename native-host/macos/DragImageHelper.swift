@@ -709,10 +709,43 @@ private final class WatermarkCanvasView: NSView {
     var image: NSImage { didSet { needsDisplay = true } }
     let originalSize: CGSize
     var existing: [[Int]] { didSet { needsDisplay = true } }
-    var newRects: [CGRect] = [] { didSet { needsDisplay = true; onDraftsChanged?() } }
+    enum Tool { case rect, brush }
+    var tool: Tool = .rect
+    var brushSize: CGFloat = 16  // view points
+    /// Each draft is one rectangle or one brush stroke (a run of square dabs); undo/remove work per stroke
+    private(set) var strokes: [[CGRect]] = [] { didSet { needsDisplay = true; onDraftsChanged?() } }
+    var newRects: [CGRect] { strokes.flatMap { $0 } }
     var onDraftsChanged: (() -> Void)?
     private var dragStart: NSPoint?
     private var dragRect: CGRect?
+    private var lastDab: NSPoint?
+
+    func removeDrafts(where pred: (CGRect) -> Bool) {
+        strokes = strokes.map { $0.filter { !pred($0) } }.filter { !$0.isEmpty }
+    }
+
+    func undoStroke() { if !strokes.isEmpty { strokes.removeLast() } }
+
+    private func paint(to p: NSPoint) {
+        // A dab every third of the brush so the stroke has no gaps
+        let step = max(brushSize / 3, 1)
+        var pts = [p]
+        if let from = lastDab {
+            let d = hypot(p.x - from.x, p.y - from.y)
+            guard d >= step else { return }
+            pts = (1...Int(d / step)).map { i in
+                let t = CGFloat(i) * step / d
+                return NSPoint(x: from.x + (p.x - from.x) * t, y: from.y + (p.y - from.y) * t)
+            }
+        }
+        var dabs: [CGRect] = []
+        for q in pts {
+            let r = CGRect(x: q.x - brushSize / 2, y: q.y - brushSize / 2, width: brushSize, height: brushSize).intersection(imageRect)
+            if !r.isNull, r.width >= 1, r.height >= 1 { dabs.append(r) }
+        }
+        lastDab = pts.last
+        if !dabs.isEmpty, !strokes.isEmpty { strokes[strokes.count - 1].append(contentsOf: dabs) }
+    }
 
     init(frame: NSRect, image: NSImage, originalSize: CGSize, existing: [[Int]]) {
         self.image = image
@@ -743,11 +776,17 @@ private final class WatermarkCanvasView: NSView {
             return CGRect(x: ir.minX + CGFloat(r[0]) * kx, y: ir.minY + CGFloat(r[1]) * ky, width: CGFloat(r[2]) * kx, height: CGFloat(r[3]) * ky)
         }
         let drafts = newRects + (dragRect.map { [$0] } ?? [])
-        // Saved regions faint, drafts (removable) strong
-        for (r, k) in saved.map({ ($0, CGFloat(0.4)) }) + drafts.map({ ($0, CGFloat(1)) }) {
-            NSColor.systemRed.withAlphaComponent(0.35 * k).setFill()
-            r.fill()
-            NSColor.systemRed.withAlphaComponent(0.9 * k).setStroke()
+        // Saved regions faint, drafts (removable) strong; filled as one union so overlapping dabs don't darken
+        for (rs, alpha) in [(saved, CGFloat(0.14)), (drafts, CGFloat(0.35))] where !rs.isEmpty {
+            let p = NSBezierPath()
+            p.windingRule = .nonZero
+            rs.forEach { p.appendRect($0) }
+            NSColor.systemRed.withAlphaComponent(alpha).setFill()
+            p.fill()
+        }
+        // Outline rectangles only: brush dabs read as a painted stroke
+        NSColor.systemRed.withAlphaComponent(0.9).setStroke()
+        for r in strokes.filter({ $0.count == 1 }).map({ $0[0] }) + (dragRect.map { [$0] } ?? []) {
             let p = NSBezierPath(rect: r.insetBy(dx: 0.5, dy: 0.5))
             p.lineWidth = 1
             p.stroke()
@@ -755,25 +794,36 @@ private final class WatermarkCanvasView: NSView {
     }
 
     override func mouseDown(with event: NSEvent) {
-        dragStart = convert(event.locationInWindow, from: nil)
+        let p = convert(event.locationInWindow, from: nil)
+        dragStart = p
         dragRect = nil
+        if tool == .brush {
+            lastDab = nil
+            strokes.append([])
+            paint(to: p)
+        }
     }
 
     override func mouseDragged(with event: NSEvent) {
         guard let s = dragStart else { return }
         let p = convert(event.locationInWindow, from: nil)
+        if tool == .brush { paint(to: p); return }
         let r = CGRect(x: min(s.x, p.x), y: min(s.y, p.y), width: abs(p.x - s.x), height: abs(p.y - s.y)).intersection(imageRect)
         dragRect = r.isNull ? nil : r
         needsDisplay = true
     }
 
     override func mouseUp(with event: NSEvent) {
-        defer { dragStart = nil; dragRect = nil; needsDisplay = true }
+        defer { dragStart = nil; dragRect = nil; lastDab = nil; needsDisplay = true }
+        if tool == .brush {
+            if strokes.last?.isEmpty == true { strokes.removeLast() }
+            return
+        }
         if let r = dragRect, r.width >= 4, r.height >= 4 {
-            newRects.append(r)
-        } else if let s = dragStart, let i = newRects.lastIndex(where: { $0.contains(s) }) {
-            // Plain click removes a new rectangle; existing regions stay (regions only accumulate)
-            newRects.remove(at: i)
+            strokes.append([r])
+        } else if let s = dragStart, let i = strokes.lastIndex(where: { $0.contains { $0.contains(s) } }) {
+            // Plain click removes a new rectangle or stroke; existing regions stay (regions only accumulate)
+            strokes.remove(at: i)
         }
     }
 }
@@ -788,6 +838,9 @@ private final class ImageEditorWindow: NSWindow {
     private let statusLabel = NSTextField(labelWithString: "")
     private let overlay = NSTextField(labelWithString: "")
     private let eraseBtn = NSButton(title: "Borrar marcas", target: nil, action: nil)
+    private let toolSeg = NSSegmentedControl(labels: ["Rectángulo", "Pincel"], trackingMode: .selectOne, target: nil, action: nil)
+    private let sizeSlider = NSSlider(value: 16, minValue: 4, maxValue: 60, target: nil, action: nil)
+    private let undoBtn = NSButton(title: "Deshacer", target: nil, action: nil)
     private var done = false
     private var dirty = false
     private var closed = false
@@ -870,8 +923,33 @@ private final class ImageEditorWindow: NSWindow {
         }
         syncSegments(initialModes)
 
-        let hint = NSTextField(wrappingLabelWithString: "Arrastra sobre la imagen para marcar una marca de agua · clic en una marca nueva para quitarla")
-        hint.frame = NSRect(x: sideX, y: y - 30, width: sideW, height: 44)
+        let toolLbl = NSTextField(labelWithString: "Herramienta")
+        toolLbl.frame = NSRect(x: sideX, y: y, width: sideW, height: 16)
+        toolLbl.font = NSFont.systemFont(ofSize: 11, weight: .semibold)
+        toolLbl.textColor = NSColor(white: 0.85, alpha: 1.0)
+        glass.addSubview(toolLbl)
+        toolSeg.frame = NSRect(x: sideX, y: y - 30, width: sideW, height: 26)
+        toolSeg.selectedSegment = 0
+        toolSeg.target = self
+        toolSeg.action = #selector(onToolChanged)
+        glass.addSubview(toolSeg)
+        sizeSlider.frame = NSRect(x: sideX, y: y - 60, width: sideW - 96, height: 24)
+        sizeSlider.target = self
+        sizeSlider.action = #selector(onSizeChanged)
+        glass.addSubview(sizeSlider)
+        undoBtn.frame = NSRect(x: sideX + sideW - 90, y: y - 60, width: 90, height: 24)
+        undoBtn.bezelStyle = .rounded
+        undoBtn.controlSize = .small
+        undoBtn.target = self
+        undoBtn.action = #selector(onUndo)
+        undoBtn.isEnabled = false
+        glass.addSubview(undoBtn)
+        canvas.brushSize = CGFloat(sizeSlider.doubleValue)
+        onToolChanged()
+        y -= 66
+
+        let hint = NSTextField(wrappingLabelWithString: "Rectángulo o pincel sobre la marca y pulsa «Borrar marcas» · clic en una marca nueva para quitarla")
+        hint.frame = NSRect(x: sideX, y: y - 50, width: sideW, height: 44)
         hint.font = NSFont.systemFont(ofSize: 10, weight: .regular)
         hint.textColor = NSColor(white: 0.75, alpha: 1.0)
         glass.addSubview(hint)
@@ -896,7 +974,8 @@ private final class ImageEditorWindow: NSWindow {
         }
         canvas.onDraftsChanged = { [weak self] in
             guard let self = self else { return }
-            self.eraseBtn.isEnabled = !self.canvas.newRects.isEmpty
+            self.eraseBtn.isEnabled = !self.canvas.strokes.isEmpty
+            self.undoBtn.isEnabled = !self.canvas.strokes.isEmpty
         }
         if ImageEditorWindow.displayPath(item) == nil { statusLabel.stringValue = "Vista previa no disponible para este formato" }
 
@@ -945,7 +1024,7 @@ private final class ImageEditorWindow: NSWindow {
             if ok {
                 // Drafts the job adopted are now saved regions
                 let ir = canvas.imageRect
-                canvas.newRects.removeAll { item.regions.contains(viewRectToImageRect($0, viewImageRect: ir, originalSize: canvas.originalSize)) }
+                canvas.removeDrafts { item.regions.contains(viewRectToImageRect($0, viewImageRect: ir, originalSize: canvas.originalSize)) }
             }
             canvas.existing = item.regions
             syncSegments()
@@ -954,6 +1033,15 @@ private final class ImageEditorWindow: NSWindow {
             statusLabel.stringValue = message ?? (path == nil ? "Vista previa no disponible para este formato" : "Listo")
         }
     }
+
+    @objc private func onToolChanged() {
+        canvas.tool = toolSeg.selectedSegment == 1 ? .brush : .rect
+        sizeSlider.isEnabled = canvas.tool == .brush
+    }
+
+    @objc private func onSizeChanged() { canvas.brushSize = CGFloat(sizeSlider.doubleValue) }
+
+    @objc private func onUndo() { canvas.undoStroke() }
 
     @objc private func onCancel() { close() }
 

@@ -29,8 +29,8 @@ class ParseJobOptionsTest(unittest.TestCase):
 
     def test_case_insensitive_and_cap(self):
         wm, regions, fmt = bw.parse_job_options(
-            {"watermark": "AUTO", "format": "SVG", "regions": [[0, 0, 1, 1]] * 100}, 10, 10)
-        self.assertEqual((wm, fmt, len(regions)), ("auto", "svg", 64))
+            {"watermark": "AUTO", "format": "SVG", "regions": [[0, 0, 1, 1]] * 5000}, 10, 10)
+        self.assertEqual((wm, fmt, len(regions)), ("auto", "svg", bw.WM_MAX_REGIONS))
 
     def test_infinity_digit_string_and_cap_after_filter(self):
         req = {"regions": [[float("inf"), 0, 5, 5], "1234"] + [[0, 0, 0, 0]] * 70 + [[1, 1, 2, 2]]}
@@ -83,6 +83,17 @@ class InpaintRegionsTest(unittest.TestCase):
         bw.inpaint_regions(Image.new("RGB", (3000, 3000)), [(100, 1000, 1500, 3)],
                            lambda r, m: (seen.append(int((m > 0).sum())), r)[1])
         self.assertTrue(seen and seen[0] > 0)
+
+    def test_brush_stroke_of_many_dabs_is_one_group(self):
+        # trazo diagonal de pincel: 300 cuadrados solapados -> un solo grupo, y rapido
+        dabs = [(100 + 3 * i, 100 + 2 * i, 12, 12) for i in range(300)]
+        calls = []
+        out = bw.inpaint_regions(Image.new("RGB", (1200, 800), (1, 2, 3)), dabs,
+                                 lambda r, m: (calls.append(1), fake_fill(r, m))[1])
+        b = np.asarray(out)
+        self.assertEqual(len(calls), 1)
+        self.assertGreater(b[106, 106, 0], 200)
+        self.assertEqual(tuple(b[700, 100]), (1, 2, 3))
 
     def test_window_only_inpaints_its_own_group(self):
         masks = []

@@ -93,6 +93,7 @@ WM_DET_URL = "https://huggingface.co/monkt/paddleocr-onnx/resolve/main/detection
 WM_LAMA_PATH = os.path.join(WM_MODELS_DIR, "lama_fp32.onnx")
 WM_DET_PATH = os.path.join(WM_MODELS_DIR, "paddleocr_det_v3.onnx")
 WM_MAX_AUTO_GROUPS = 8  # ~2 s por grupo en CPU: sin tope, una foto con mucho texto tardaria minutos
+WM_MAX_REGIONS = 4000  # los trazos de pincel llegan como muchos cuadrados pequeños
 WM_PAD = 8  # el borde difuminado de inpaint_regions (~50 %) cae sobre el fondo, no sobre la marca
 
 
@@ -768,7 +769,10 @@ def inpaint_regions(img, boxes, inpaint_fn, on_group=None):
     mask = np.zeros((H, W), dtype=bool)
     for x, y, w, h in boxes:
         mask[max(y, 0):max(y + h, 0), max(x, 0):max(x + w, 0)] = True
-    groups = group_boxes(boxes, pad=8, gap=32)
+    # Una caja por zona conectada: miles de cuadrados de pincel se agrupan sin el coste cuadratico de group_boxes.
+    lab, _ = nd_label(mask)
+    comps = [(s[1].start, s[0].start, s[1].stop - s[1].start, s[0].stop - s[0].start) for s in find_objects(lab) if s]
+    groups = group_boxes(comps, pad=8, gap=32)
     for i, (gx, gy, gw, gh) in enumerate(groups):
         if on_group:
             on_group(i, len(groups))
@@ -817,7 +821,7 @@ def parse_job_options(req: dict, img_w: int, img_h: int):
         x1, y1 = min(x + w, img_w), min(y + h, img_h)
         if x1 > x0 and y1 > y0:
             regions.append((x0, y0, x1 - x0, y1 - y0))
-    return watermark, regions[:64], fmt
+    return watermark, regions[:WM_MAX_REGIONS], fmt
 
 
 def ensure_wm_models(job_id: str) -> bool:
