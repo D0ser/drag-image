@@ -11,7 +11,9 @@ const {
   detectImageTypeFromBytes,
   extToMime,
   buildSafeFilename,
-  uint8ArrayToBase64
+  uint8ArrayToBase64,
+  SHELF_MENU_SEND,
+  SHELF_MENU_EDIT
 } = globalThis.DragImageUtils;
 
 const MAX_IMAGE_BYTES = 25 * 1024 * 1024; // 25 MB
@@ -24,8 +26,13 @@ const pendingNativeRequests = new Map();
 function setupContextMenus() {
   chrome.contextMenus.removeAll(() => {
     chrome.contextMenus.create({
-      id: 'dragimage-send-shelf',
+      id: SHELF_MENU_SEND,
       title: 'Enviar al estante flotante DragImage',
+      contexts: ['image']
+    });
+    chrome.contextMenus.create({
+      id: SHELF_MENU_EDIT,
+      title: 'Editar en DragImage…',
       contexts: ['image']
     });
   });
@@ -197,7 +204,7 @@ chrome.commands.onCommand.addListener((command) => {
 });
 
 chrome.contextMenus.onClicked.addListener(async (info, tab) => {
-  if (!info || !info.srcUrl || info.menuItemId !== 'dragimage-send-shelf') return;
+  if (!info || !info.srcUrl || (info.menuItemId !== SHELF_MENU_SEND && info.menuItemId !== SHELF_MENU_EDIT)) return;
   const settings = await getSettingsAsync();
   const tabId = tab && tab.id ? tab.id : null;
   const bgMode = normalizeBgMode(settings.bgMode);
@@ -213,7 +220,8 @@ chrome.contextMenus.onClicked.addListener(async (info, tab) => {
       enhanceMode,
       watermarkMode,
       outputFormat,
-      showShelf: true
+      showShelf: true,
+      openEditor: info.menuItemId === SHELF_MENU_EDIT
     });
     notifyTabToast(
       tabId,
@@ -465,7 +473,8 @@ async function handleSendToShelf(params) {
         addToShelf: true,
         showShelf: params.showShelf !== false,
         x: params.x,
-        y: params.y
+        y: params.y,
+        ...(params.openEditor === true ? { openEditor: true } : {})
       },
       10000
     );

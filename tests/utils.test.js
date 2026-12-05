@@ -22,7 +22,9 @@ const {
   isWebpOrAvif,
   buildSafeFilename,
   uint8ArrayToBase64,
-  base64ToUint8Array
+  base64ToUint8Array,
+  SHELF_MENU_SEND,
+  SHELF_MENU_EDIT
 } = require('../src/utils.js');
 
 test('DEFAULT_SETTINGS and normalizeBgMode handle background modes safely', () => {
@@ -229,4 +231,9 @@ test('watermarkMode and outputFormat defaults and normalizers', () => {
   assert.equal(normalizeWatermarkMode(5), 'off');
   assert.equal(normalizeOutputFormat(' SVG '), 'svg');
   assert.equal(normalizeOutputFormat('jpg'), 'png');
+});
+
+test('shelf context menu ids are stable', () => {
+  assert.equal(SHELF_MENU_SEND, 'dragimage-send-shelf');
+  assert.equal(SHELF_MENU_EDIT, 'dragimage-edit-shelf');
 });

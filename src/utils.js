@@ -7,6 +7,9 @@
 })(typeof globalThis !== 'undefined' ? globalThis : this, function () {
   'use strict';
 
+  const SHELF_MENU_SEND = 'dragimage-send-shelf';
+  const SHELF_MENU_EDIT = 'dragimage-edit-shelf';
+
   const DEFAULT_SETTINGS = {
     enabled: true,
     convertWebpAvif: true,
@@ -570,6 +573,8 @@
     isWebpOrAvif,
     buildSafeFilename,
     uint8ArrayToBase64,
-    base64ToUint8Array
+    base64ToUint8Array,
+    SHELF_MENU_SEND,
+    SHELF_MENU_EDIT
   };
 });
