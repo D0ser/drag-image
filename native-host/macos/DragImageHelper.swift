@@ -444,10 +444,31 @@ private final class ShelfItem {
     var activeJob: BgJob?
     var disposed = false
     weak var cardView: ShelfCardView?
+    // The open editor listens here; startProcessing reports after updating the card
+    var onChange: ((ShelfItemEvent) -> Void)?
 
     init(originalPath: String) {
         self.originalPath = originalPath
         self.filePath = originalPath
+    }
+}
+
+private enum ShelfItemEvent {
+    case progress(String, Int)
+    case completed(ok: Bool, message: String?)
+}
+
+private struct ItemSnapshot {
+    var bg, enh, wm, fmt: String
+    var filePath: String
+    var previewPath: String?
+    var regions: [[Int]]
+}
+
+extension ItemSnapshot {
+    fileprivate init(_ item: ShelfItem) {
+        self.init(bg: item.activeBgMode, enh: item.activeEnhanceMode, wm: item.activeWatermarkMode, fmt: item.activeOutputFormat,
+                  filePath: item.filePath, previewPath: item.previewPath, regions: item.regions)
     }
 }
 
@@ -684,10 +705,11 @@ private func orientedPixelSize(_ path: String) -> CGSize? {
 }
 
 private final class WatermarkCanvasView: NSView {
-    let image: NSImage
+    var image: NSImage { didSet { needsDisplay = true } }
     let originalSize: CGSize
-    let existing: [[Int]]
-    var newRects: [CGRect] = []
+    var existing: [[Int]] { didSet { needsDisplay = true } }
+    var newRects: [CGRect] = [] { didSet { needsDisplay = true; onDraftsChanged?() } }
+    var onDraftsChanged: (() -> Void)?
     private var dragStart: NSPoint?
     private var dragRect: CGRect?
 
@@ -714,17 +736,17 @@ private final class WatermarkCanvasView: NSView {
     override func draw(_ dirtyRect: NSRect) {
         let ir = imageRect
         image.draw(in: ir, from: .zero, operation: .sourceOver, fraction: 1, respectFlipped: true, hints: nil)
-        var rects = existing.compactMap { r -> CGRect? in
+        let saved = existing.compactMap { r -> CGRect? in
             guard r.count == 4, originalSize.width > 0, originalSize.height > 0 else { return nil }
             let kx = ir.width / originalSize.width, ky = ir.height / originalSize.height
             return CGRect(x: ir.minX + CGFloat(r[0]) * kx, y: ir.minY + CGFloat(r[1]) * ky, width: CGFloat(r[2]) * kx, height: CGFloat(r[3]) * ky)
         }
-        rects += newRects
-        if let d = dragRect { rects.append(d) }
-        for r in rects {
-            NSColor.systemRed.withAlphaComponent(0.35).setFill()
+        let drafts = newRects + (dragRect.map { [$0] } ?? [])
+        // Saved regions faint, drafts (removable) strong
+        for (r, k) in saved.map({ ($0, CGFloat(0.4)) }) + drafts.map({ ($0, CGFloat(1)) }) {
+            NSColor.systemRed.withAlphaComponent(0.35 * k).setFill()
             r.fill()
-            NSColor.systemRed.withAlphaComponent(0.9).setStroke()
+            NSColor.systemRed.withAlphaComponent(0.9 * k).setStroke()
             let p = NSBezierPath(rect: r.insetBy(dx: 0.5, dy: 0.5))
             p.lineWidth = 1
             p.stroke()
@@ -755,22 +777,43 @@ private final class WatermarkCanvasView: NSView {
     }
 }
 
-private final class WatermarkEditorWindow: NSWindow {
+/// "Editar imagen": per-image options with live preview. Cancel (Esc / close box) restores the snapshot taken at open.
+private final class ImageEditorWindow: NSWindow {
+    let item: ShelfItem
+    private weak var controller: ShelfController?
+    private let snapshot: ItemSnapshot
     private let canvas: WatermarkCanvasView
-    private let onConfirm: ([[Int]]) -> Void
+    private var segments: [(NSSegmentedControl, [String])] = []
+    private let statusLabel = NSTextField(labelWithString: "")
+    private let overlay = NSTextField(labelWithString: "")
+    private let eraseBtn = NSButton(title: "Borrar marcas", target: nil, action: nil)
+    private var done = false
+    private var closed = false
     var onClosed: (() -> Void)?
 
-    init?(imagePath: String, originalSize: CGSize, existing: [[Int]], onConfirm: @escaping ([[Int]]) -> Void) {
-        guard let img = NSImage(contentsOfFile: imagePath), img.size.width > 0, img.size.height > 0 else { return nil }
-        let width: CGFloat = 600
-        let height: CGFloat = 500
-        let barH: CGFloat = 48
-        canvas = WatermarkCanvasView(frame: NSRect(x: 12, y: barH, width: width - 24, height: height - barH - 30), image: img, originalSize: originalSize, existing: existing)
-        self.onConfirm = onConfirm
+    /// What NSImage may show: the PNG preview or the output itself, never an .svg
+    private static func displayPath(_ item: ShelfItem) -> String? {
+        let p = item.previewPath ?? item.filePath
+        return p.lowercased().hasSuffix(".svg") ? nil : p
+    }
+
+    init?(item: ShelfItem, controller: ShelfController) {
+        guard let size = orientedPixelSize(item.originalPath),
+              let img = NSImage(contentsOfFile: ImageEditorWindow.displayPath(item) ?? item.originalPath),
+              img.size.width > 0, img.size.height > 0 else { return nil }
+        self.item = item
+        self.controller = controller
+        snapshot = ItemSnapshot(item)
+        let width: CGFloat = 900
+        let height: CGFloat = 600
+        let barH: CGFloat = 52
+        let sideW: CGFloat = 230
+        let canvasFrame = NSRect(x: 12, y: barH, width: width - sideW - 36, height: height - barH - 34)
+        canvas = WatermarkCanvasView(frame: canvasFrame, image: img, originalSize: size, existing: item.regions)
         super.init(contentRect: NSRect(x: 0, y: 0, width: width, height: height),
                    styleMask: [.titled, .closable, .fullSizeContentView],
                    backing: .buffered, defer: false)
-        title = "Marcar marca de agua"
+        title = "Editar imagen"
         titlebarAppearsTransparent = true
         isReleasedWhenClosed = false
         level = .floating
@@ -789,49 +832,144 @@ private final class WatermarkEditorWindow: NSWindow {
         glass.layer?.borderColor = NSColor(white: 1.0, alpha: 0.25).cgColor
         glass.addSubview(canvas)
 
-        let hint = NSTextField(labelWithString: "Arrastra para marcar · clic en una marca nueva para quitarla")
-        hint.frame = NSRect(x: 12, y: 16, width: 250, height: 16)
+        overlay.frame = NSRect(x: canvasFrame.midX - 90, y: canvasFrame.midY - 14, width: 180, height: 28)
+        overlay.alignment = .center
+        overlay.font = NSFont.systemFont(ofSize: 14, weight: .semibold)
+        overlay.textColor = .white
+        overlay.wantsLayer = true
+        overlay.layer?.cornerRadius = 8
+        overlay.layer?.backgroundColor = NSColor(white: 0, alpha: 0.55).cgColor
+        overlay.isHidden = true
+        glass.addSubview(overlay)
+
+        // Same option sets as the shelf rows
+        let rows: [(String, [String], [String], String)] = [
+            ("Fondo", ["Original", "Blanco", "Sin fondo"], ["original", "white", "transparent"], item.activeBgMode),
+            ("HD", ["Off", "1×", "2×", "4×"], ["off", "1x", "2x", "4x"], item.activeEnhanceMode),
+            ("Marca", ["Off", "Auto"], ["off", "auto"], item.activeWatermarkMode),
+            ("Formato", ["PNG", "SVG"], ["png", "svg"], item.activeOutputFormat),
+        ]
+        let sideX = width - sideW - 12
+        var y = height - 60
+        for (label, labels, modes, _) in rows {
+            let lbl = NSTextField(labelWithString: label)
+            lbl.frame = NSRect(x: sideX, y: y, width: sideW, height: 16)
+            lbl.font = NSFont.systemFont(ofSize: 11, weight: .semibold)
+            lbl.textColor = NSColor(white: 0.85, alpha: 1.0)
+            glass.addSubview(lbl)
+            let seg = NSSegmentedControl(labels: labels, trackingMode: .selectOne, target: nil, action: #selector(onSegmentChanged))
+            seg.target = self
+            seg.frame = NSRect(x: sideX, y: y - 30, width: sideW, height: 26)
+            glass.addSubview(seg)
+            segments.append((seg, modes))
+            y -= 66
+        }
+        syncSegments()
+
+        let hint = NSTextField(wrappingLabelWithString: "Arrastra sobre la imagen para marcar una marca de agua · clic en una marca nueva para quitarla")
+        hint.frame = NSRect(x: sideX, y: y - 30, width: sideW, height: 44)
         hint.font = NSFont.systemFont(ofSize: 10, weight: .regular)
-        hint.textColor = NSColor(white: 0.8, alpha: 1.0)
-        hint.lineBreakMode = .byTruncatingTail
+        hint.textColor = NSColor(white: 0.75, alpha: 1.0)
         glass.addSubview(hint)
 
+        statusLabel.frame = NSRect(x: 14, y: 18, width: width - 430, height: 16)
+        statusLabel.font = NSFont.systemFont(ofSize: 11, weight: .regular)
+        statusLabel.textColor = NSColor(white: 0.85, alpha: 1.0)
+        statusLabel.lineBreakMode = .byTruncatingTail
+        glass.addSubview(statusLabel)
+
         let cancelBtn = NSButton(title: "Cancelar", target: nil, action: #selector(onCancel))
-        cancelBtn.frame = NSRect(x: width - 234, y: 10, width: 96, height: 28)
         cancelBtn.keyEquivalent = "\u{1b}"
-        // "Borrar marcas" = erase the watermarks: it confirms and runs the job
-        let okBtn = NSButton(title: "Borrar marcas", target: nil, action: #selector(onApply))
-        okBtn.frame = NSRect(x: width - 134, y: 10, width: 120, height: 28)
+        let okBtn = NSButton(title: "Listo", target: nil, action: #selector(onDone))
         okBtn.keyEquivalent = "\r"
-        for b in [cancelBtn, okBtn] {
+        eraseBtn.action = #selector(onErase)
+        eraseBtn.isEnabled = false
+        for (b, x, w) in [(eraseBtn, width - 400, CGFloat(130)), (cancelBtn, width - 260, CGFloat(110)), (okBtn, width - 140, CGFloat(126))] {
+            b.frame = NSRect(x: x, y: 12, width: w, height: 28)
             b.target = self
             b.bezelStyle = .rounded
             glass.addSubview(b)
         }
+        canvas.onDraftsChanged = { [weak self] in
+            guard let self = self else { return }
+            self.eraseBtn.isEnabled = !self.canvas.newRects.isEmpty
+        }
+        if ImageEditorWindow.displayPath(item) == nil { statusLabel.stringValue = "Vista previa no disponible para este formato" }
 
         contentView = glass
         center()
+        item.onChange = { [weak self] ev in self?.handle(ev) }
     }
 
-    @objc private func onCancel() {
+    private func syncSegments() {
+        let values = [item.activeBgMode, item.activeEnhanceMode, item.activeWatermarkMode, item.activeOutputFormat]
+        for ((seg, modes), v) in zip(segments, values) { seg.selectedSegment = modes.firstIndex(of: v) ?? 0 }
+    }
+
+    private func selectedModes() -> [String] {
+        return segments.map { seg, modes in modes[max(0, min(modes.count - 1, seg.selectedSegment))] }
+    }
+
+    private func process(regions: [[Int]]?) {
+        let m = selectedModes()
+        controller?.startProcessing(item: item, bgMode: m[0], enhanceMode: m[1], watermarkMode: m[2], outputFormat: m[3], regions: regions)
+    }
+
+    @objc private func onSegmentChanged() {
+        // Drafts stay drafts: nil keeps saved regions (or those of a pending Borrar marcas job)
+        process(regions: nil)
+    }
+
+    @objc private func onErase() {
+        let ir = canvas.imageRect
+        let new = canvas.newRects
+            .map { viewRectToImageRect($0, viewImageRect: ir, originalSize: canvas.originalSize) }
+            .filter { $0[2] > 0 && $0[3] > 0 }
+        if !new.isEmpty { process(regions: item.regions + new) }
+    }
+
+    private func handle(_ ev: ShelfItemEvent) {
+        switch ev {
+        case .progress(_, let pct):
+            let t = "Procesando… \(pct)%"
+            overlay.stringValue = t
+            overlay.isHidden = false
+            statusLabel.stringValue = t
+        case .completed(let ok, let message):
+            overlay.isHidden = true
+            if ok {
+                // Drafts the job adopted are now saved regions
+                let ir = canvas.imageRect
+                canvas.newRects.removeAll { item.regions.contains(viewRectToImageRect($0, viewImageRect: ir, originalSize: canvas.originalSize)) }
+            }
+            canvas.existing = item.regions
+            syncSegments()
+            let path = ImageEditorWindow.displayPath(item)
+            if let p = path, let img = NSImage(contentsOfFile: p), img.size.width > 0 { canvas.image = img }
+            statusLabel.stringValue = message ?? (path == nil ? "Vista previa no disponible para este formato" : "Listo")
+        }
+    }
+
+    @objc private func onCancel() { close() }
+
+    @objc private func onDone() { finish() }
+
+    /// Close keeping the item as it is (Listo, another editor opening, item removed)
+    func finish() {
+        done = true
         close()
     }
 
     override func close() {
+        if closed { return }
+        closed = true
+        item.onChange = nil
+        if !done { controller?.restore(item, to: snapshot) }
         // Last strong ref may drop inside onClosed: don't touch self after it
         let cb = onClosed
         onClosed = nil
         super.close()
         cb?()
-    }
-
-    @objc private func onApply() {
-        let ir = canvas.imageRect
-        let regions = canvas.newRects
-            .map { viewRectToImageRect($0, viewImageRect: ir, originalSize: canvas.originalSize) }
-            .filter { $0[2] > 0 && $0[3] > 0 }
-        if !regions.isEmpty { onConfirm(regions) }
-        close()
     }
 }
 
@@ -852,7 +990,7 @@ private final class ShelfController: NSObject {
     private var emptyLabel: NSTextField?
     private var gridContainer: NSView?
     private var items: [ShelfItem] = []
-    private var wmEditor: WatermarkEditorWindow?
+    private var imageEditor: ImageEditorWindow?
 
     private func ensurePanel() {
         if panel != nil { return }
@@ -1095,6 +1233,7 @@ private final class ShelfController: NSObject {
     }
 
     func removeItem(_ item: ShelfItem) {
+        if imageEditor?.item === item { imageEditor?.finish() }
         item.disposed = true
         item.activeJob?.cancelled = true
         item.cardView?.removeFromSuperview()
@@ -1103,6 +1242,7 @@ private final class ShelfController: NSObject {
     }
 
     func clearItems() {
+        imageEditor?.finish()
         for item in items {
             item.disposed = true
             item.activeJob?.cancelled = true
@@ -1221,27 +1361,41 @@ private final class ShelfController: NSObject {
 
     @objc private func onMarkWatermark(_ sender: NSMenuItem) {
         guard let item = sender.representedObject as? ShelfItem else { return }
-        // previewPath is the PNG render when filePath is an SVG; NSImage can't load the SVG itself
-        guard let size = orientedPixelSize(item.originalPath),
-              let editor = WatermarkEditorWindow(imagePath: item.previewPath ?? item.filePath, originalSize: size, existing: item.regions, onConfirm: { [weak self] new in
-                  guard let self = self, !item.disposed else { return }
-                  // item.regions adopts these only once the job succeeds (see startProcessing)
-                  self.startProcessing(item: item, bgMode: item.activeBgMode, enhanceMode: item.activeEnhanceMode, watermarkMode: item.activeWatermarkMode, outputFormat: item.activeOutputFormat, regions: item.regions + new)
-              }) else {
-            footerLabel?.stringValue = "No se pudo abrir la imagen para marcar"
+        openEditor(for: item)
+    }
+
+    func openEditor(for item: ShelfItem) {
+        // One editor at a time: the open one closes as Listo
+        imageEditor?.finish()
+        guard let editor = ImageEditorWindow(item: item, controller: self) else {
+            footerLabel?.stringValue = "No se pudo abrir la imagen para editar"
             return
         }
-        wmEditor?.close()
-        wmEditor = editor
-        // Release the window, image and item once it closes (Cancel, Borrar marcas or the title-bar button)
+        imageEditor = editor
+        // Release the window, image and item once it closes
         editor.onClosed = { [weak self, weak editor] in
-            if let self = self, self.wmEditor === editor { self.wmEditor = nil }
+            if let self = self, self.imageEditor === editor { self.imageEditor = nil }
         }
         NSApp.activate(ignoringOtherApps: true)
         editor.makeKeyAndOrderFront(nil)
     }
 
-    private func startProcessing(item: ShelfItem, bgMode: String, enhanceMode: String, watermarkMode: String, outputFormat: String, regions newRegions: [[Int]]? = nil) {
+    func restore(_ item: ShelfItem, to snap: ItemSnapshot) {
+        item.activeJob?.cancelled = true
+        item.activeJob = nil
+        item.activeBgMode = snap.bg
+        item.activeEnhanceMode = snap.enh
+        item.activeWatermarkMode = snap.wm
+        item.activeOutputFormat = snap.fmt
+        item.filePath = snap.filePath
+        item.previewPath = snap.previewPath
+        item.regions = snap.regions
+        item.cardView?.setProgress(busy: false, text: "", pct: 0)
+        item.cardView?.refreshDisplay()
+        updateModeHint()
+    }
+
+    func startProcessing(item: ShelfItem, bgMode: String, enhanceMode: String, watermarkMode: String, outputFormat: String, regions newRegions: [[Int]]? = nil) {
         let bg = normalizeBgMode(bgMode)
         let enh = normalizeEnhanceMode(enhanceMode)
         let wm = normalizeWatermarkMode(watermarkMode)
@@ -1249,6 +1403,8 @@ private final class ShelfController: NSObject {
         // Keep regions from an editor job still running, so changing another option doesn't drop them
         let regions = newRegions ?? item.activeJob?.regions ?? item.regions
         item.activeJob?.cancelled = true
+        // Instant results below leave no job running
+        item.activeJob = nil
 
         if bg == "original" && enh == "off" && wm == "off" && fmt == "png" && regions.isEmpty {
             item.filePath = item.originalPath
@@ -1259,6 +1415,7 @@ private final class ShelfController: NSObject {
             item.activeOutputFormat = "png"
             item.cardView?.setProgress(busy: false, text: "", pct: 0)
             item.cardView?.refreshDisplay()
+            item.onChange?(.completed(ok: true, message: nil))
             return
         }
 
@@ -1273,6 +1430,7 @@ private final class ShelfController: NSObject {
             item.activeOutputFormat = fmt
             item.cardView?.setProgress(busy: false, text: "", pct: 0)
             item.cardView?.refreshDisplay()
+            item.onChange?(.completed(ok: true, message: nil))
             return
         }
 
@@ -1290,6 +1448,7 @@ private final class ShelfController: NSObject {
         let job = BgJob(id: UUID().uuidString.replacingOccurrences(of: "-", with: ""), inputPath: item.originalPath, outputPath: outPath, mode: bg, enhanceMode: enh, watermarkMode: wm, regions: regions, outputFormat: fmt)
         item.activeJob = job
         item.cardView?.setProgress(busy: true, text: "En cola...", pct: 5)
+        item.onChange?(.progress("En cola...", 5))
 
         job.onStart = {
             DispatchQueue.main.async {
@@ -1310,6 +1469,7 @@ private final class ShelfController: NSObject {
                 else if stage == "compose" { lbl = "Refinando..." }
                 item.cardView?.setProgress(busy: true, text: lbl, pct: pct)
                 self.footerLabel?.stringValue = "Procesando con IA... \(pct)%"
+                item.onChange?(.progress(lbl, pct))
             }
         }
         job.onComplete = { ok, path, err in
@@ -1329,12 +1489,14 @@ private final class ShelfController: NSObject {
                     item.activeOutputFormat = fmt
                     item.cardView?.setProgress(busy: false, text: "", pct: 0)
                     item.cardView?.refreshDisplay()
-                    self.footerLabel?.stringValue = job.engine.contains("wm:none")
-                        ? "No se detectó texto; usa «Marcar marca de agua…»"
-                        : "¡Listo! Arrastra la miniatura a tu editor"
+                    let hint: String? = job.engine.contains("wm:none") ? "No se detectó texto; usa «Marcar marca de agua…»" : nil
+                    self.footerLabel?.stringValue = hint ?? "¡Listo! Arrastra la miniatura a tu editor"
+                    item.onChange?(.completed(ok: true, message: hint))
                 } else {
                     item.cardView?.setProgress(busy: false, text: "", pct: 0)
-                    self.footerLabel?.stringValue = err ?? "Error procesando; usando Original"
+                    let msg = err ?? "Error procesando; usando Original"
+                    self.footerLabel?.stringValue = msg
+                    item.onChange?(.completed(ok: false, message: msg))
                 }
             }
         }
@@ -1612,6 +1774,28 @@ assert(viewRectToImageRect(CGRect(x: 10, y: 10, width: 20, height: 10), viewImag
 private let app = NSApplication.shared
 app.setActivationPolicy(.accessory)
 private let controller = ShelfController()
+#if DEBUG
+private func restoreSelfCheck(_ c: ShelfController) {
+    let png = dragImageTempRoot().appendingPathComponent("selfcheck_\(UUID().uuidString.prefix(8)).png")
+    try? FileManager.default.createDirectory(at: png.deletingLastPathComponent(), withIntermediateDirectories: true, attributes: nil)
+    let rep = NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: 4, pixelsHigh: 4, bitsPerSample: 8, samplesPerPixel: 4, hasAlpha: true, isPlanar: false, colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0)!
+    try? rep.representation(using: .png, properties: [:])?.write(to: png)
+    let item = ShelfItem(originalPath: png.path)
+    item.regions = [[1, 1, 2, 2]]
+    let snap = ItemSnapshot(item)
+    let job = BgJob(id: "x", inputPath: png.path, outputPath: "/dev/null", mode: "white", enhanceMode: "2x", watermarkMode: "auto", regions: [], outputFormat: "svg")
+    item.activeJob = job
+    item.activeBgMode = "white"; item.activeEnhanceMode = "2x"; item.activeWatermarkMode = "auto"; item.activeOutputFormat = "svg"
+    item.filePath = "/tmp/other.svg"; item.previewPath = "/tmp/other.png"; item.regions = [[0, 0, 3, 3]]
+    c.restore(item, to: snap)
+    assert(item.activeBgMode == snap.bg && item.activeEnhanceMode == snap.enh && item.activeWatermarkMode == snap.wm && item.activeOutputFormat == snap.fmt)
+    assert(item.filePath == png.path && item.previewPath == nil && item.regions == [[1, 1, 2, 2]])
+    assert(item.activeJob == nil && job.cancelled)
+    try? FileManager.default.removeItem(at: png)
+    FileHandle.standardError.write("restoreSelfCheck ok\n".data(using: .utf8)!)
+}
+restoreSelfCheck(controller)
+#endif
 GlobalHotKey.onPress = { controller.toggleShelf(x: nil, y: nil) }
 _ = GlobalHotKey.set(mods: 3, vk: 0x44, label: "Ctrl+Alt+D")
 startStdioLoop(controller: controller)
