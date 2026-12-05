@@ -719,6 +719,7 @@ private final class WatermarkCanvasView: NSView {
     private var dragStart: NSPoint?
     private var dragRect: CGRect?
     private var lastDab: NSPoint?
+    private var strokeEnd: NSPoint?  // Shift+click draws a straight stroke from here
 
     func removeDrafts(where pred: (CGRect) -> Bool) {
         strokes = strokes.map { $0.filter { !pred($0) } }.filter { !$0.isEmpty }
@@ -798,7 +799,8 @@ private final class WatermarkCanvasView: NSView {
         dragStart = p
         dragRect = nil
         if tool == .brush {
-            lastDab = nil
+            let straight = event.modifierFlags.contains(.shift) && strokeEnd != nil
+            lastDab = straight ? strokeEnd : nil
             strokes.append([])
             paint(to: p)
         }
@@ -814,6 +816,7 @@ private final class WatermarkCanvasView: NSView {
     }
 
     override func mouseUp(with event: NSEvent) {
+        if tool == .brush, let d = lastDab { strokeEnd = d }
         defer { dragStart = nil; dragRect = nil; lastDab = nil; needsDisplay = true }
         if tool == .brush {
             if strokes.last?.isEmpty == true { strokes.removeLast() }
@@ -839,7 +842,7 @@ private final class ImageEditorWindow: NSWindow {
     private let overlay = NSTextField(labelWithString: "")
     private let eraseBtn = NSButton(title: "Borrar marcas", target: nil, action: nil)
     private let toolSeg = NSSegmentedControl(labels: ["Rectángulo", "Pincel"], trackingMode: .selectOne, target: nil, action: nil)
-    private let sizeSlider = NSSlider(value: 16, minValue: 4, maxValue: 60, target: nil, action: nil)
+    private let sizeSlider = NSSlider(value: 16, minValue: 2, maxValue: 60, target: nil, action: nil)
     private let undoBtn = NSButton(title: "Deshacer", target: nil, action: nil)
     private var done = false
     private var dirty = false
@@ -948,7 +951,7 @@ private final class ImageEditorWindow: NSWindow {
         onToolChanged()
         y -= 66
 
-        let hint = NSTextField(wrappingLabelWithString: "Rectángulo o pincel sobre la marca y pulsa «Borrar marcas» · clic en una marca nueva para quitarla")
+        let hint = NSTextField(wrappingLabelWithString: "Pinta sobre la marca y pulsa «Borrar marcas» · Mayús+clic: línea recta desde el último trazo · clic en modo Rectángulo quita una marca nueva")
         hint.frame = NSRect(x: sideX, y: y - 50, width: sideW, height: 44)
         hint.font = NSFont.systemFont(ofSize: 10, weight: .regular)
         hint.textColor = NSColor(white: 0.75, alpha: 1.0)
