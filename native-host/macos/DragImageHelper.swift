@@ -789,6 +789,7 @@ private final class ImageEditorWindow: NSWindow {
     private let overlay = NSTextField(labelWithString: "")
     private let eraseBtn = NSButton(title: "Borrar marcas", target: nil, action: nil)
     private var done = false
+    private var dirty = false
     private var closed = false
     var onClosed: (() -> Void)?
 
@@ -818,7 +819,8 @@ private final class ImageEditorWindow: NSWindow {
         title = "Editar imagen"
         titlebarAppearsTransparent = true
         isReleasedWhenClosed = false
-        level = .floating
+        // One level above the shelf panel (.floating) so showShelfAt never covers it
+        level = NSWindow.Level(rawValue: NSWindow.Level.floating.rawValue + 1)
         isOpaque = false
         backgroundColor = .clear
 
@@ -914,6 +916,7 @@ private final class ImageEditorWindow: NSWindow {
 
     private func process(regions: [[Int]]?) {
         let m = selectedModes()
+        dirty = true
         controller?.startProcessing(item: item, bgMode: m[0], enhanceMode: m[1], watermarkMode: m[2], outputFormat: m[3], regions: regions)
     }
 
@@ -966,7 +969,8 @@ private final class ImageEditorWindow: NSWindow {
         if closed { return }
         closed = true
         item.onChange = nil
-        if !done { controller?.restore(item, to: snapshot) }
+        // Cancel with no changes leaves the item (and any shelf job) alone
+        if !done && dirty { controller?.restore(item, to: snapshot) }
         // Last strong ref may drop inside onClosed: don't touch self after it
         let cb = onClosed
         onClosed = nil
@@ -1374,6 +1378,12 @@ private final class ShelfController: NSObject {
     }
 
     func openEditor(for item: ShelfItem, initialModes: [String]? = nil) {
+        // Same item: bring the open editor back instead of committing and re-snapshotting
+        if let e = imageEditor, e.item === item {
+            NSApp.activate(ignoringOtherApps: true)
+            e.makeKeyAndOrderFront(nil)
+            return
+        }
         // One editor at a time: the open one closes as Listo
         imageEditor?.finish()
         guard let editor = ImageEditorWindow(item: item, controller: self, initialModes: initialModes) else {
