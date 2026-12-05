@@ -633,6 +633,7 @@ private final class ShelfCardView: NSView, NSDraggingSource {
 
     override func mouseDown(with event: NSEvent) {
         downPoint = convert(event.locationInWindow, from: nil)
+        if event.clickCount == 2 { controller?.openEditor(for: item) }
     }
 
     override func mouseDragged(with event: NSEvent) {
@@ -797,7 +798,8 @@ private final class ImageEditorWindow: NSWindow {
         return p.lowercased().hasSuffix(".svg") ? nil : p
     }
 
-    init?(item: ShelfItem, controller: ShelfController) {
+    /// initialModes (bg, enh, wm, fmt) only preselects the segments; the snapshot is still the item's real state
+    init?(item: ShelfItem, controller: ShelfController, initialModes: [String]? = nil) {
         guard let size = orientedPixelSize(item.originalPath),
               let img = NSImage(contentsOfFile: ImageEditorWindow.displayPath(item) ?? item.originalPath),
               img.size.width > 0, img.size.height > 0 else { return nil }
@@ -864,7 +866,7 @@ private final class ImageEditorWindow: NSWindow {
             segments.append((seg, modes))
             y -= 66
         }
-        syncSegments()
+        syncSegments(initialModes)
 
         let hint = NSTextField(wrappingLabelWithString: "Arrastra sobre la imagen para marcar una marca de agua · clic en una marca nueva para quitarla")
         hint.frame = NSRect(x: sideX, y: y - 30, width: sideW, height: 44)
@@ -901,8 +903,8 @@ private final class ImageEditorWindow: NSWindow {
         item.onChange = { [weak self] ev in self?.handle(ev) }
     }
 
-    private func syncSegments() {
-        let values = [item.activeBgMode, item.activeEnhanceMode, item.activeWatermarkMode, item.activeOutputFormat]
+    private func syncSegments(_ preset: [String]? = nil) {
+        let values = preset ?? [item.activeBgMode, item.activeEnhanceMode, item.activeWatermarkMode, item.activeOutputFormat]
         for ((seg, modes), v) in zip(segments, values) { seg.selectedSegment = modes.firstIndex(of: v) ?? 0 }
     }
 
@@ -1210,10 +1212,11 @@ private final class ShelfController: NSObject {
         }
     }
 
-    func addFile(_ path: String, bgMode: String, enhanceMode: String, watermarkMode: String, outputFormat: String) {
-        guard FileManager.default.fileExists(atPath: path) else { return }
+    @discardableResult
+    func addFile(_ path: String, bgMode: String, enhanceMode: String, watermarkMode: String, outputFormat: String, process: Bool = true) -> ShelfItem? {
+        guard FileManager.default.fileExists(atPath: path) else { return nil }
         if items.contains(where: { $0.originalPath == path || $0.filePath == path }) {
-            return
+            return nil
         }
         ensurePanel()
         let item = ShelfItem(originalPath: path)
@@ -1227,9 +1230,10 @@ private final class ShelfController: NSObject {
         let enh = normalizeEnhanceMode(enhanceMode)
         let wm = normalizeWatermarkMode(watermarkMode)
         let fmt = normalizeOutputFormat(outputFormat)
-        if (bg != "original" || enh != "off" || wm != "off" || fmt != "png") && isBgAvailable() {
+        if process && (bg != "original" || enh != "off" || wm != "off" || fmt != "png") && isBgAvailable() {
             startProcessing(item: item, bgMode: bg, enhanceMode: enh, watermarkMode: wm, outputFormat: fmt)
         }
+        return item
     }
 
     func removeItem(_ item: ShelfItem) {
@@ -1291,6 +1295,11 @@ private final class ShelfController: NSObject {
 
     func buildContextMenu(for item: ShelfItem) -> NSMenu {
         let menu = NSMenu()
+        let edit = NSMenuItem(title: "Editar…", action: #selector(onMarkWatermark(_:)), keyEquivalent: "")
+        edit.target = self
+        edit.representedObject = item
+        menu.addItem(edit)
+        menu.addItem(.separator())
         let bgChoices: [(String, String)] = [("Original", "original"), ("Fondo blanco", "white"), ("Sin fondo (Transparente)", "transparent")]
         for (title, val) in bgChoices {
             let mi = NSMenuItem(title: title, action: #selector(onContextAction(_:)), keyEquivalent: "")
@@ -1364,10 +1373,10 @@ private final class ShelfController: NSObject {
         openEditor(for: item)
     }
 
-    func openEditor(for item: ShelfItem) {
+    func openEditor(for item: ShelfItem, initialModes: [String]? = nil) {
         // One editor at a time: the open one closes as Listo
         imageEditor?.finish()
-        guard let editor = ImageEditorWindow(item: item, controller: self) else {
+        guard let editor = ImageEditorWindow(item: item, controller: self, initialModes: initialModes) else {
             footerLabel?.stringValue = "No se pudo abrir la imagen para editar"
             return
         }
@@ -1642,6 +1651,7 @@ private func startStdioLoop(controller: ShelfController) {
                 let b64 = msg["base64"] as? String ?? ""
                 let addToShelf = msg["addToShelf"] as? Bool ?? true
                 let showShelf = msg["showShelf"] as? Bool ?? false
+                let openEditor = msg["openEditor"] as? Bool ?? false
                 let x = (msg["x"] as? NSNumber)?.intValue
                 let y = (msg["y"] as? NSNumber)?.intValue
                 let reqBg = msg["bgMode"] as? String
@@ -1662,7 +1672,11 @@ private func startStdioLoop(controller: ShelfController) {
                 if addToShelf || showShelf {
                     DispatchQueue.main.async {
                         if addToShelf {
-                            controller.addFile(stagedPath, bgMode: effectiveBg, enhanceMode: effectiveEnh, watermarkMode: effectiveWm, outputFormat: effectiveFmt)
+                            // openEditor: add as Original, the editor preselects the globals and the user taps to process
+                            let added = controller.addFile(stagedPath, bgMode: effectiveBg, enhanceMode: effectiveEnh, watermarkMode: effectiveWm, outputFormat: effectiveFmt, process: !openEditor)
+                            if openEditor, let item = added {
+                                controller.openEditor(for: item, initialModes: [effectiveBg, effectiveEnh, effectiveWm, effectiveFmt])
+                            }
                         }
                         if showShelf {
                             controller.showShelfAt(x: x, y: y)
@@ -1670,7 +1684,7 @@ private func startStdioLoop(controller: ShelfController) {
                     }
                 }
 
-                sendNativeMessage([
+                var staged: [String: Any] = [
                     "ok": true,
                     "type": "STAGED",
                     "id": reqId,
@@ -1679,8 +1693,11 @@ private func startStdioLoop(controller: ShelfController) {
                     "enhanceMode": effectiveEnh,
                     "watermarkMode": effectiveWm,
                     "outputFormat": effectiveFmt,
-                    "processing": (effectiveBg != "original" || effectiveEnh != "off" || effectiveWm != "off" || effectiveFmt != "png") && isBgAvailable()
-                ])
+                    // openEditor launches no job, so "processing" must not claim one
+                    "processing": !(openEditor && addToShelf) && (effectiveBg != "original" || effectiveEnh != "off" || effectiveWm != "off" || effectiveFmt != "png") && isBgAvailable()
+                ]
+                if openEditor { staged["openEditor"] = true }
+                sendNativeMessage(staged)
 
             case "SHOW_SHELF":
                 let x = (msg["x"] as? NSNumber)?.intValue
